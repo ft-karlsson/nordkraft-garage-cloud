@@ -16,9 +16,13 @@ set -euo pipefail
 #
 # Options
 #   --mode hybrid|controller|agent   (default: hybrid)
-#   --dev                   dev preset (implies --mode hybrid, skips WireGuard/NATS/Kata)
+#   --dev                   dev preset (implies --mode hybrid, skips WireGuard/NATS, runtime runc)
 #   --controller <ip>       (agent only) controller's internal IP
-#   --kata                  install Kata Containers for VM isolation (not dev)
+#   --runtime kata|gvisor|runc   what isolates containers on this node (default: runc).
+#                           kata: a micro-VM per container, needs KVM. gvisor: a user-space
+#                           kernel per container, runs on ordinary cloud servers.
+#                           --dev takes runc or gvisor
+#   --kata                  same as --runtime kata
 #   --binary <path>         use a locally built binary instead of downloading a release
 #   --build-from <repo>     build container-api from a checkout on this machine (installs rustup + gcc)
 #   --version <tag>         release tag to download (default: latest)
@@ -31,7 +35,7 @@ set -euo pipefail
 
 MODE="hybrid"
 DEV=false
-KATA=false
+RUNTIME="runc"
 FORCE=false
 CONTROLLER_IP=""
 LOCAL_BINARY=""
@@ -46,7 +50,8 @@ while [[ $# -gt 0 ]]; do
     --mode)        MODE="$2"; shift 2 ;;
     --role)        MODE="$2"; [[ "$MODE" == "server" ]] && MODE="hybrid"; shift 2 ;;  # legacy
     --dev)         DEV=true; shift ;;
-    --kata)        KATA=true; shift ;;
+    --runtime)     RUNTIME="$2"; shift 2 ;;
+    --kata)        RUNTIME="kata"; shift ;;
     --force)       FORCE=true; shift ;;
     --controller)  CONTROLLER_IP="$2"; shift 2 ;;
     --binary)      LOCAL_BINARY="$2"; shift 2 ;;
@@ -55,13 +60,15 @@ while [[ $# -gt 0 ]]; do
     --bind)        DEV_BIND="$2"; shift 2 ;;
     --no-systemd)  USE_SYSTEMD=false; shift ;;
     --reset)       RESET=true; shift ;;
-    -h|--help)     sed -n '4,25p' "$0"; exit 0 ;;
+    -h|--help)     sed -n '4,29p' "$0"; exit 0 ;;
     *) echo "Unknown option: $1"; exit 1 ;;
   esac
 done
 
 case "$MODE" in hybrid|controller|agent) ;; *) echo "--mode must be hybrid, controller or agent"; exit 1 ;; esac
+case "$RUNTIME" in kata|gvisor|runc) ;; *) echo "--runtime must be kata, gvisor or runc"; exit 1 ;; esac
 if $DEV; then MODE="hybrid"; fi
+if $DEV && [[ "$RUNTIME" == "kata" ]]; then echo "--dev cannot run Kata; use --runtime gvisor or runc"; exit 1; fi
 if [[ "$MODE" == "agent" && -z "$CONTROLLER_IP" ]]; then
   echo "--mode agent requires --controller <ip>"; exit 1
 fi
@@ -89,6 +96,8 @@ CNI_VERSION="1.6.2"
 # Kata 4.x ships two tarballs: kata-static-* is the Rust runtime (runtime-rs, default since
 # 4.0); kata-go-static-* is the Go shim (containerd-shim-kata-v2) this installer configures.
 KATA_VERSION="4.4.0"
+# gVisor releases are named by date. One archive holds runsc and its helpers.
+GVISOR_VERSION="${GVISOR_VERSION:-20261207}"
 
 GREEN='\033[0;32m'; YELLOW='\033[1;33m'; RED='\033[0;31m'; BLUE='\033[0;34m'; NC='\033[0m'
 log()     { echo -e "${GREEN}[nordkraft]${NC} $1"; }
@@ -237,7 +246,7 @@ fi
 log "containerd configured"
 
 # --- Kata (optional, production isolation) -----------------------------------
-if $KATA && ! $DEV; then
+if [[ "$RUNTIME" == "kata" ]]; then
   if [[ ! -x /opt/kata/bin/kata-runtime ]]; then
     log "Installing Kata Containers ${KATA_VERSION}..."
     apt-get install -y -qq zstd
@@ -261,6 +270,27 @@ EOF
     svc restart containerd
   fi
   log "Kata Containers ready"
+fi
+
+# --- gVisor (optional, isolation without KVM) --------------------------------
+# No containerd configuration: Nordkraft hands nerdctl the path to runsc, which runs
+# it under containerd's ordinary shim. gVisor's own shim cannot open the log address
+# nerdctl gives a detached container.
+if [[ "$RUNTIME" == "gvisor" ]]; then
+  if ! /usr/local/bin/runsc --version 2>/dev/null | grep -q "release-${GVISOR_VERSION}"; then
+    log "Installing gVisor ${GVISOR_VERSION}..."
+    apt-get install -y -qq zstd
+    GVISOR_URL="https://storage.googleapis.com/gvisor/releases/release/${GVISOR_VERSION}/$(uname -m)"
+    GVISOR_TMP=$(mktemp -d)
+    curl -fsSL -o "${GVISOR_TMP}/gvisor.tar.zstd" "${GVISOR_URL}/gvisor.tar.zstd"
+    curl -fsSL -o "${GVISOR_TMP}/gvisor.tar.zstd.sha512" "${GVISOR_URL}/gvisor.tar.zstd.sha512"
+    (cd "$GVISOR_TMP" && sha512sum -c gvisor.tar.zstd.sha512) \
+      || error "gVisor ${GVISOR_VERSION}: checksum does not match"
+    tar --zstd -xf "${GVISOR_TMP}/gvisor.tar.zstd" -C /usr/local/bin
+    rm -rf "$GVISOR_TMP"
+  fi
+  /usr/local/bin/runsc --version >/dev/null || error "runsc does not run on this machine"
+  log "gVisor ready ($(/usr/local/bin/runsc --version | head -1))"
 fi
 
 # =============================================================================
@@ -424,6 +454,8 @@ BIND_ADDRESS=${DEV_BIND}
 BIND_PORT=${API_PORT}
 DATABASE_URL=${DATABASE_URL}
 BRIDGE_PUBLISH_ADDR=${DEV_BIND}
+# What isolates containers: runc (the dev default) or gvisor.
+RUNTIME=${RUNTIME}
 $($IN_ORBSTACK && echo "PUBLIC_HOST=$(hostname).orb.local" || echo "# PUBLIC_HOST=<hostname or IP to print in URLs>")
 # info: what changed. debug: every request, peer lookup and start-up check too.
 # Rocket's own per-request lines stay off unless this names rocket (info,rocket=info).
@@ -450,7 +482,9 @@ MACVLAN_INTERFACE=$(ip -o route get 1.1.1.1 | awk '{print $5}')
 CONTROLLER_IP=${VPN_SERVER_IP}
 ADMIN_API_KEY=$(openssl rand -hex 32)
 ADMIN_ALLOWED_IPS=127.0.0.1,${VPN_SERVER_IP}
-USE_KATA=$($KATA && echo true || echo false)
+# What isolates containers on this node: kata | gvisor | runc. The node refuses to
+# start if it cannot provide it; there is no fallback.
+RUNTIME=${RUNTIME}
 INGRESS_ENABLED=false
 QUOTA_ENFORCED=false
 # Per-volume disk limits (XFS project quotas): auto | required | off. See setup/VOLUME_QUOTAS.md
@@ -479,7 +513,9 @@ NETWORK_MODE=macvlan
 MACVLAN_INTERFACE=$(ip -o route get "$CONTROLLER_IP" | awk '{print $5}')
 AGENT_INTERFACE=$(ip -o route get "$CONTROLLER_IP" | awk '{print $5}')
 ADMIN_API_KEY=unused-on-agent
-USE_KATA=$($KATA && echo true || echo false)
+# What isolates containers on this node: kata | gvisor | runc. The node refuses to
+# start if it cannot provide it; there is no fallback.
+RUNTIME=${RUNTIME}
 # Per-volume disk limits (XFS project quotas): auto | required | off. See setup/VOLUME_QUOTAS.md
 VOLUME_QUOTA=auto
 # Fixed-size writable layer per container via the EROFS snapshotter (erofs | empty = unlimited)

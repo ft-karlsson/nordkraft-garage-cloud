@@ -61,7 +61,7 @@ Status: **Mark II**, in production at Garage Cloud since December 2026. Current 
 
 **Scheduling.** Agents send a heartbeat with disk and container state; the controller places new containers by the space a node actually has free and sends assignments over NATS. Hybrid mode runs workloads on the controller itself.
 
-**Isolation.** Each container is a Kata Containers micro-VM on KVM via containerd (`USE_KATA`, `KATA_RUNTIME_CLASS`), with an EROFS-backed rootfs cap (`ROOTFS_SNAPSHOTTER`, `NODE_ROOTFS_SIZE_MB`). Containers get an address on a macvlan network with per-tenant nftables rules; nothing is reachable from outside the tunnel until published.
+**Isolation.** The runtime is an explicit choice per node (`RUNTIME=kata|gvisor|runc`): a Kata Containers micro-VM on KVM, a gVisor user-space kernel where there is no KVM, or plain runc for development. A node that cannot provide its runtime refuses to start. Each container's own filesystem has an EROFS-backed cap (`ROOTFS_SNAPSHOTTER`, `NODE_ROOTFS_SIZE_MB`). Containers get an address on a macvlan network with per-tenant nftables rules; nothing is reachable from outside the tunnel until published.
 
 **Publishing.** Three paths, all driven by reconcilers on the controller against a pfSense/HAProxy edge: HTTPS ingress on a platform subdomain with a wildcard certificate; the user's own domain with DNS verification and ACME (HTTP-01 served by the controller); and single TCP ports with an allowlist (or SNI routing). See [`setup/INGRESS_PFSENSE.md`](setup/INGRESS_PFSENSE.md), [`setup/CUSTOM_DOMAINS.md`](setup/CUSTOM_DOMAINS.md), [`setup/EXPOSE.md`](setup/EXPOSE.md).
 
@@ -134,7 +134,7 @@ The script prints the agent's WireGuard public key. Add it as a peer on the cont
 --mode hybrid|controller|agent   default hybrid
 --dev                   dev preset (implies hybrid)
 --controller <ip>       agent only
---kata                  install Kata Containers (VM isolation)
+--runtime kata|gvisor|runc   what isolates containers (default runc); --kata = --runtime kata
 --binary <path>         use a local build instead of a GitHub release
 --build-from <repo>     build container-api from a checkout
 --version <tag>         pin a release
@@ -165,14 +165,14 @@ These are optional and documented per feature in [`setup/`](setup): a pfSense/HA
 | `WG_INTERFACE`, `VPN_NETWORK`, `LOCAL_NETWORK` | WireGuard identity and the user network |
 | `BIND_ADDRESS`, `BIND_PORT` | API bind; agents listen on their LAN/WireGuard address for the internal API |
 | `CONTROLLER_URL`, `CONTROLLER_INTERNAL_IP` | Where an agent finds its controller, and who may call its internal API |
-| `CONTAINERD_SOCKET`, `CONTAINER_RUNTIME`, `USE_KATA`, `KATA_RUNTIME_CLASS` | Runtime |
+| `CONTAINERD_SOCKET`, `CONTAINER_RUNTIME`, `RUNTIME`, `KATA_RUNTIME_CLASS`, `RUNSC_PATH` | Runtime |
 | `NETWORK_MODE`, `CONTAINER_NETWORK`, `AGENT_INTERFACE` | `macvlan` (production) or `bridge` (dev) |
 | `ROOTFS_SNAPSHOTTER`, `NODE_ROOTFS_SIZE_MB`, `VOLUME_QUOTA`, `QUOTA_ENFORCED` | Rootfs cap and volume quotas |
 | `ENERGY_ENABLED`, `ENERGY_PRICE_AREA`, `ENERGINET_API_URL` | Energy attribution |
 | `MONITORING_ENABLED`, `MONITORING_ALERTS` | Telemetry and alarms |
 | `ADMIN_API_KEY`, `ADMIN_ALLOWED_IPS`, `SIGNUP_API_URL` | Admin routes and the signup backend |
 | `ACCOUNT_DELETION_GRACE_DAYS`, `ACCOUNT_DELETION_AUTO_PURGE` | Account lifecycle |
-| `DEV_MODE`, `DISABLE_KATA` | Dev preset |
+| `DEV_MODE` | Dev preset |
 
 The CLI keeps its state in `~/.nordkraft/` (`connection.json` from `nordkraft setup`, `api_url` from `nordkraft config set-api`, `deployments/*.nk`).
 

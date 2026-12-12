@@ -37,11 +37,14 @@ pub struct AppConfig {
     pub acme_account_name: String,
     pub acme_http01_webrootfolder: String,
 
-    // Container Runtime Configuration (nerdctl + Kata)
+    // Container runtime configuration
     pub container_runtime: String, // "nerdctl" (or "podman" for fallback)
-    pub use_kata: bool,            // Enable Kata by default for agents
-    pub disable_kata: bool,        // Explicit override to disable Kata
+    /// RUNTIME=kata|gvisor|runc: what isolates a container on this node.
+    /// An explicit choice; a node that cannot provide it refuses to start.
+    pub runtime: Runtime,
     pub kata_runtime_class: String, // "io.containerd.kata.v2"
+    /// RUNSC_PATH (default /usr/local/bin/runsc): the gVisor binary.
+    pub runsc_path: String,
     pub container_restart_policy: String, // "unless-stopped"
 
     // Admin API security (for signup-api → container-api provisioning)
@@ -129,6 +132,74 @@ pub struct AppConfig {
     pub energinet_api_url: String,
 }
 
+/// What isolates a container from the host and from other containers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Runtime {
+    /// A micro-VM per container (Kata Containers on KVM).
+    Kata,
+    /// A user-space kernel per container (gVisor). Needs no nested
+    /// virtualisation, so it runs on ordinary cloud servers.
+    Gvisor,
+    /// Plain containers. Development and trusted single-user nodes only.
+    Runc,
+}
+
+impl Runtime {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Runtime::Kata => "kata",
+            Runtime::Gvisor => "gvisor",
+            Runtime::Runc => "runc",
+        }
+    }
+
+    /// Resolve the runtime from RUNTIME, or from the variables it replaces.
+    ///
+    /// `runtime` is the value of RUNTIME; `use_kata` and `disable_kata` are
+    /// the old USE_KATA and DISABLE_KATA, read for one release so existing
+    /// nodes keep their behaviour. An unknown RUNTIME is an error, never a
+    /// default: a typo must not turn isolation off.
+    pub fn resolve(
+        runtime: Option<&str>,
+        use_kata: Option<&str>,
+        disable_kata: Option<&str>,
+        runs_containers: bool,
+    ) -> Result<(Runtime, Option<&'static str>), String> {
+        if let Some(value) = runtime.filter(|v| !v.trim().is_empty()) {
+            return value.parse().map(|r| (r, None));
+        }
+        let truthy = |v: Option<&str>| v.map(|s| s.trim().eq_ignore_ascii_case("true"));
+        if truthy(disable_kata) == Some(true) {
+            return Ok((Runtime::Runc, Some("DISABLE_KATA=true")));
+        }
+        match truthy(use_kata) {
+            Some(true) => Ok((Runtime::Kata, Some("USE_KATA=true"))),
+            Some(false) => Ok((Runtime::Runc, Some("USE_KATA=false"))),
+            // Nothing set: nodes that run containers isolate them with Kata,
+            // as before. A controller runs none, so the value is unused there.
+            None if runs_containers => Ok((Runtime::Kata, None)),
+            None => Ok((Runtime::Runc, None)),
+        }
+    }
+}
+
+impl std::str::FromStr for Runtime {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_lowercase().as_str() {
+            "kata" => Ok(Runtime::Kata),
+            "gvisor" => Ok(Runtime::Gvisor),
+            "runc" => Ok(Runtime::Runc),
+            other => Err(format!(
+                "Unknown RUNTIME '{}' (expected 'kata', 'gvisor' or 'runc')",
+                other
+            )),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum NetworkMode {
@@ -162,7 +233,7 @@ impl std::str::FromStr for NetworkMode {
 ///
 /// What dev mode means:
 ///   - no WireGuard: every caller is the dev user (DEV_MODE=true)
-///   - no NATS, no pfSense/HAProxy, no Kata, no macvlan, no ingress
+///   - no NATS, no pfSense/HAProxy, plain runc, no macvlan, no ingress
 ///   - bridge networking with published ports
 ///   - API on 127.0.0.1:8001 — trust everyone who can reach the port
 ///   - schema + dev user/garage/node seeded on startup
@@ -172,7 +243,7 @@ pub fn apply_dev_preset() {
         ("NORDKRAFT_MODE", "hybrid"),
         ("NODE_ID", "dev-node"),
         ("NATS_ENABLED", "false"),
-        ("DISABLE_KATA", "true"),
+        ("RUNTIME", "runc"),
         ("NETWORK_MODE", "bridge"),
         ("INGRESS_ENABLED", "false"),
         ("CUSTOM_DOMAINS_ENABLED", "false"),
@@ -229,8 +300,26 @@ pub fn init_config() -> AppConfig {
         .parse()
         .unwrap_or(OperationMode::Hybrid);
 
-    // Kata is ON by default for agent/hybrid modes, OFF for controller
-    let default_use_kata = mode.is_agent();
+    let (runtime, legacy) = match Runtime::resolve(
+        env::var("RUNTIME").ok().as_deref(),
+        env::var("USE_KATA").ok().as_deref(),
+        env::var("DISABLE_KATA").ok().as_deref(),
+        mode.is_agent(),
+    ) {
+        Ok(resolved) => resolved,
+        Err(e) => {
+            // No logger yet, and no safe default: stop here.
+            eprintln!("FATAL: {e}");
+            std::process::exit(1);
+        }
+    };
+    if let Some(var) = legacy {
+        eprintln!(
+            "WARNING: {var} is deprecated; set RUNTIME={} instead. \
+             The old variable is read for one more release.",
+            runtime.as_str()
+        );
+    }
 
     AppConfig {
         // Core configuration
@@ -299,17 +388,15 @@ pub fn init_config() -> AppConfig {
         acme_http01_webrootfolder: env::var("ACME_HTTP01_WEBROOTFOLDER")
             .unwrap_or_else(|_| "/var/www/acme".to_string()),
 
-        // Container Runtime Configuration (nerdctl + Kata)
+        // Container runtime configuration
         container_runtime: env::var("CONTAINER_RUNTIME").unwrap_or_else(|_| "nerdctl".to_string()),
-        use_kata: env::var("USE_KATA")
-            .map(|v| v.parse().unwrap_or(default_use_kata))
-            .unwrap_or(default_use_kata),
-        disable_kata: env::var("DISABLE_KATA")
-            .unwrap_or_else(|_| "false".to_string())
-            .parse()
-            .unwrap_or(false),
+        runtime,
         kata_runtime_class: env::var("KATA_RUNTIME_CLASS")
             .unwrap_or_else(|_| "io.containerd.kata.v2".to_string()),
+        runsc_path: env::var("RUNSC_PATH")
+            .ok()
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "/usr/local/bin/runsc".to_string()),
         container_restart_policy: env::var("CONTAINER_RESTART_POLICY")
             .unwrap_or_else(|_| "unless-stopped".to_string()),
 
@@ -412,5 +499,49 @@ pub fn init_config() -> AppConfig {
             .ok()
             .filter(|s| !s.trim().is_empty())
             .unwrap_or_else(|| crate::services::energy::energinet::DEFAULT_API_URL.to_string()),
+    }
+}
+
+#[cfg(test)]
+mod runtime_tests {
+    use super::Runtime;
+
+    #[test]
+    fn explicit_runtime_wins_over_the_old_variables() {
+        let r = Runtime::resolve(Some("gvisor"), Some("true"), Some("true"), true);
+        assert_eq!(r, Ok((Runtime::Gvisor, None)));
+        let r = Runtime::resolve(Some(" RunC "), None, None, true);
+        assert_eq!(r, Ok((Runtime::Runc, None)));
+    }
+
+    #[test]
+    fn unknown_runtime_is_an_error_not_a_default() {
+        assert!(Runtime::resolve(Some("gvisr"), None, None, true).is_err());
+        assert!(Runtime::resolve(Some("docker"), Some("true"), None, true).is_err());
+    }
+
+    #[test]
+    fn old_variables_are_still_read() {
+        let r = Runtime::resolve(None, Some("true"), Some("true"), true);
+        assert_eq!(r, Ok((Runtime::Runc, Some("DISABLE_KATA=true"))));
+        let r = Runtime::resolve(None, Some("true"), None, false);
+        assert_eq!(r, Ok((Runtime::Kata, Some("USE_KATA=true"))));
+        let r = Runtime::resolve(None, Some("false"), None, true);
+        assert_eq!(r, Ok((Runtime::Runc, Some("USE_KATA=false"))));
+        // an empty RUNTIME counts as unset
+        let r = Runtime::resolve(Some(""), None, Some("true"), true);
+        assert_eq!(r, Ok((Runtime::Runc, Some("DISABLE_KATA=true"))));
+    }
+
+    #[test]
+    fn nothing_set_means_kata_where_containers_run() {
+        assert_eq!(
+            Runtime::resolve(None, None, None, true),
+            Ok((Runtime::Kata, None))
+        );
+        assert_eq!(
+            Runtime::resolve(None, None, None, false),
+            Ok((Runtime::Runc, None))
+        );
     }
 }

@@ -155,7 +155,7 @@ export DATABASE_URL=postgresql://garage_user:changeme@localhost:5432/garage_clou
 export NATS_URL=nats://127.0.0.1:4222
 export BIND_ADDRESS=127.0.0.1
 export BIND_PORT=8001
-export USE_KATA=true
+export RUNTIME=kata
 export CONTAINER_RUNTIME=nerdctl
 
 ./target/release/nordkraft serve
