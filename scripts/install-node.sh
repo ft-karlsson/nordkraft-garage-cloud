@@ -386,8 +386,25 @@ fi
 if ! $DEV; then
   printf 'erofs\n' > /etc/modules-load.d/erofs.conf
   modprobe erofs || warn "erofs kernel module not available — rootfs limits off"
-  if ! grep -q 'snapshotter.v1.erofs' /etc/containerd/config.toml; then
-    cat >> /etc/containerd/config.toml <<CONF
+  # Older installs carry these settings at the end of config.toml (marked by the
+  # comment below). New ones get a drop-in: containerd's default config has had an
+  # erofs section of its own since 2.2, so the section's presence says nothing about
+  # whether ours was written, and a second copy of a table is a parse error.
+  EROFS_DROPIN=/etc/containerd/conf.d/50-nordkraft-erofs.toml
+  if ! grep -q '^# EROFS snapshotter: fixed-size' /etc/containerd/config.toml; then
+    if ! grep -Eq '^imports *=.*conf\.d' /etc/containerd/config.toml; then
+      if grep -Eq '^imports *= *\[ *\]' /etc/containerd/config.toml; then
+        sed -i -E "s|^imports *= *\[ *\]|imports = ['/etc/containerd/conf.d/*.toml']|" /etc/containerd/config.toml
+      elif ! grep -Eq '^imports *=' /etc/containerd/config.toml; then
+        sed -i "1a imports = ['/etc/containerd/conf.d/*.toml']" /etc/containerd/config.toml
+      else
+        warn "containerd config.toml has its own imports; add /etc/containerd/conf.d/*.toml or rootfs limits stay off"
+      fi
+      CONTAINERD_CHANGED=true
+    fi
+    mkdir -p /etc/containerd/conf.d
+    cat > "${EROFS_DROPIN}.new" <<CONF
+version = 3
 
 # EROFS snapshotter: fixed-size writable layer per container. See setup/VOLUME_QUOTAS.md
 [plugins."io.containerd.snapshotter.v1.erofs"]
@@ -403,7 +420,12 @@ if ! $DEV; then
     snapshotter = "erofs"
     differ = "erofs"
 CONF
-    CONTAINERD_CHANGED=true
+    if cmp -s "${EROFS_DROPIN}.new" "$EROFS_DROPIN"; then
+      rm -f "${EROFS_DROPIN}.new"
+    else
+      mv "${EROFS_DROPIN}.new" "$EROFS_DROPIN"
+      CONTAINERD_CHANGED=true
+    fi
   fi
 fi
 svc enable-now containerd
