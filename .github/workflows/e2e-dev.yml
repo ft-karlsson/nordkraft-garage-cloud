@@ -120,6 +120,25 @@ jobs:
         if: failure()
         run: sudo journalctl -u nordkraft-node -n 200 --no-pager
 
+      # What the node logged as wrong over the whole run (the tail above only
+      # reaches back a few steps), and why containers that should be gone are
+      # still there: remove each one by hand and show what the runtime says.
+      - name: Errors and leftover containers on failure
+        if: failure()
+        run: |
+          echo "── warnings and errors, whole run"
+          sudo journalctl -u nordkraft-node --no-pager | grep -E ' (ERROR|WARN) ' | grep -v 'DEV MODE\|^.*WARN container_api: - ' | tail -80 || true
+          echo "── containers left"
+          sudo nerdctl ps -a --format '{{.Names}}  {{.Status}}' || true
+          for c in $(sudo nerdctl ps -a --format '{{.Names}}'); do
+            echo "── $c"
+            sudo nerdctl inspect --format '{{.State.Status}} pid={{.State.Pid}}' "$c" || true
+            sudo ctr -n default tasks ps "$(sudo nerdctl inspect --format '{{.Id}}' "$c")" 2>&1 | head -10 || true
+            sudo nerdctl rm -f -v "$c" 2>&1 | tail -5 || true
+          done
+          echo "── containerd, last errors"
+          sudo journalctl -u containerd --no-pager -n 400 | grep -iE 'error|fail' | tail -40 || true
+
       - name: Snapshot diff on failure
         if: failure()
         run: git diff --no-color tests/snapshots || true
