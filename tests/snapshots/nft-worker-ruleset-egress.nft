@@ -35,6 +35,8 @@ table inet nordkraft_worker {
 
 	chain input {
 		type filter hook input priority filter; policy accept;
+		# answers to what the worker itself started (a health check) may come back
+		iifname "veth*" ct state established,related accept
 		iifname "veth*" counter drop comment "sandboxes-never-reach-host"
 	}
 }

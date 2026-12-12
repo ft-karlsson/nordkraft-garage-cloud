@@ -144,6 +144,10 @@ pub fn render(rules: &WorkerRules) -> String {
 
     out.push_str("\tchain input {\n");
     out.push_str("\t\ttype filter hook input priority filter; policy accept;\n");
+    out.push_str(
+        "\t\t# answers to what the worker itself started (a health check) may come back\n",
+    );
+    out.push_str("\t\tiifname \"veth*\" ct state established,related accept\n");
     out.push_str("\t\tiifname \"veth*\" counter drop comment \"sandboxes-never-reach-host\"\n");
     out.push_str("\t}\n");
 
@@ -396,6 +400,10 @@ mod tests {
             assert!(text
                 .contains("iifname \"veth*\" counter drop comment \"sandboxes-never-reach-host\""));
             assert!(text.contains("fib saddr . iif oif missing counter drop comment \"spoof\""));
+            // ...but the worker may talk to its sandboxes: only replies come in.
+            let input = text.split("chain input").nth(1).unwrap();
+            let reply = input.find("ct state established,related accept").unwrap();
+            assert!(reply < input.find("sandboxes-never-reach-host").unwrap());
         }
     }
 
