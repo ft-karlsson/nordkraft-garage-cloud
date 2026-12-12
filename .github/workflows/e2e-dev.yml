@@ -44,18 +44,22 @@ jobs:
         run: cd client-cli && cargo clippy --all-targets -- -D warnings
       - name: clippy (nordkraft-meterd)
         run: cd nordkraft-meterd && cargo clippy --all-targets -- -D warnings
+      - name: clippy (nordkraft-egressd)
+        run: cd nordkraft-egressd && cargo clippy --all-targets -- -D warnings
       - name: fmt (container-api)
         run: cd container-api && cargo fmt --check
       - name: unit tests
         run: cd container-api && cargo test
       - name: unit tests (nordkraft-meterd)
         run: cd nordkraft-meterd && cargo test
+      - name: fmt + unit tests (nordkraft-egressd)
+        run: cd nordkraft-egressd && cargo fmt --check && cargo test
       # The golden rulesets the PeerReconciler renders must be valid nft syntax
       # (dry run against the real parser; nothing is applied).
       - name: nft syntax check of generated rulesets
         run: |
           sudo apt-get install -y -qq nftables >/dev/null
-          for f in tests/snapshots/nft-ruleset-*.nft; do sudo nft -c -f "$f"; done
+          for f in tests/snapshots/nft-*.nft; do sudo nft -c -f "$f"; done
 
   e2e:
     name: Install dev node + smoke test (${{ matrix.runtime }})

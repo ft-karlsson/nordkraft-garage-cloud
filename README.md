@@ -135,6 +135,8 @@ The script prints the agent's WireGuard public key. Add it as a peer on the cont
 --dev                   dev preset (implies hybrid)
 --controller <ip>       agent only
 --runtime kata|gvisor|runc   what isolates containers (default runc); --kata = --runtime kata
+--network macvlan|routed   (agent) macvlan on your own LAN, routed on cloud servers (default macvlan)
+--egress <ip>           (agent) egress server: sandboxes' only way out, and the node's resolver
 --binary <path>         use a local build instead of a GitHub release
 --build-from <repo>     build container-api from a checkout
 --version <tag>         pin a release
@@ -166,7 +168,7 @@ These are optional and documented per feature in [`setup/`](setup): a pfSense/HA
 | `BIND_ADDRESS`, `BIND_PORT` | API bind; agents listen on their LAN/WireGuard address for the internal API |
 | `CONTROLLER_URL`, `CONTROLLER_INTERNAL_IP` | Where an agent finds its controller, and who may call its internal API |
 | `CONTAINERD_SOCKET`, `CONTAINER_RUNTIME`, `RUNTIME`, `KATA_RUNTIME_CLASS`, `RUNSC_PATH` | Runtime |
-| `NETWORK_MODE`, `CONTAINER_NETWORK`, `AGENT_INTERFACE` | `macvlan` (production) or `bridge` (dev) |
+| `NETWORK_MODE`, `CONTAINER_NETWORK`, `AGENT_INTERFACE`, `EGRESS_ADDRESS` | `macvlan` (your own LAN), `routed` (cloud servers: a link and a /32 route per sandbox, the worker filters) or `bridge` (dev) |
 | `ROOTFS_SNAPSHOTTER`, `NODE_ROOTFS_SIZE_MB`, `VOLUME_QUOTA`, `QUOTA_ENFORCED` | Rootfs cap and volume quotas |
 | `ENERGY_ENABLED`, `ENERGY_PRICE_AREA`, `ENERGINET_API_URL` | Energy attribution |
 | `MONITORING_ENABLED`, `MONITORING_ALERTS` | Telemetry and alarms |

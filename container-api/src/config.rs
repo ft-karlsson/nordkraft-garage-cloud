@@ -86,6 +86,9 @@ pub struct AppConfig {
     // published ports). Bridge needs no physical interface, no shims, no
     // routes — it is what `serve --dev` uses.
     pub network_mode: NetworkMode,
+    /// EGRESS_ADDRESS: the installation's egress server. When set, sandboxes
+    /// use it as their resolver and it is their only way out (routed mode).
+    pub egress_address: Option<String>,
     // Address published ports bind to in bridge mode (default 0.0.0.0)
     pub bridge_publish_addr: String,
     // Hostname/IP to print in access URLs (bridge mode). Default: derived from
@@ -203,8 +206,12 @@ impl std::str::FromStr for Runtime {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum NetworkMode {
+    /// A macvlan network per user on the node's LAN (the garage).
     Macvlan,
+    /// nerdctl's default bridge with published ports (dev mode).
     Bridge,
+    /// A point-to-point link and a /32 route per sandbox (cloud servers).
+    Routed,
 }
 
 impl NetworkMode {
@@ -212,7 +219,12 @@ impl NetworkMode {
         match self {
             NetworkMode::Macvlan => "macvlan",
             NetworkMode::Bridge => "bridge",
+            NetworkMode::Routed => "routed",
         }
+    }
+
+    pub fn is_routed(&self) -> bool {
+        matches!(self, NetworkMode::Routed)
     }
 
     pub fn is_bridge(&self) -> bool {
@@ -227,8 +239,9 @@ impl std::str::FromStr for NetworkMode {
         match s.to_lowercase().as_str() {
             "bridge" => Ok(NetworkMode::Bridge),
             "macvlan" => Ok(NetworkMode::Macvlan),
+            "routed" => Ok(NetworkMode::Routed),
             other => Err(format!(
-                "Unknown NETWORK_MODE '{}' (expected 'macvlan' or 'bridge')",
+                "Unknown NETWORK_MODE '{}' (expected 'macvlan', 'routed' or 'bridge')",
                 other
             )),
         }
@@ -445,10 +458,27 @@ pub fn init_config() -> AppConfig {
             .unwrap_or(4096),
 
         // Networking — macvlan unless told otherwise
-        network_mode: env::var("NETWORK_MODE")
+        network_mode: match env::var("NETWORK_MODE")
             .ok()
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(NetworkMode::Macvlan),
+            .filter(|v| !v.trim().is_empty())
+        {
+            None => NetworkMode::Macvlan,
+            // A typo must not quietly become another network model.
+            Some(v) => v.trim().parse().unwrap_or_else(|e| {
+                eprintln!("FATAL: {e}");
+                std::process::exit(1);
+            }),
+        },
+        egress_address: env::var("EGRESS_ADDRESS")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .inspect(|s| {
+                if s.parse::<std::net::Ipv4Addr>().is_err() {
+                    eprintln!("FATAL: EGRESS_ADDRESS '{s}' is not an IPv4 address");
+                    std::process::exit(1);
+                }
+            }),
         bridge_publish_addr: env::var("BRIDGE_PUBLISH_ADDR")
             .unwrap_or_else(|_| "0.0.0.0".to_string()),
         public_host: env::var("PUBLIC_HOST").ok().filter(|s| !s.is_empty()),

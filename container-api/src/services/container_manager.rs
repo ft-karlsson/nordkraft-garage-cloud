@@ -18,6 +18,7 @@ use crate::models::{ContainerInfo, PortMapping, PortSpec, RegistryAuth};
 use crate::services::macvlan_manager::MacvlanManager;
 use crate::services::nats_service::{NatsMessage, NatsService, NatsSubjects};
 use crate::services::persistence::PersistenceManager;
+use crate::services::routed_network::RoutedNetwork;
 use std::collections::HashMap;
 use tokio::sync::mpsc;
 use tracing::{debug, error, info, warn};
@@ -301,6 +302,16 @@ pub async fn force_remove(
     })
 }
 
+/// The resolvers a sandbox is started with. An installation with an egress
+/// server resolves through it and nowhere else: that is where names are
+/// steered and logged. Without one, public resolvers as before.
+pub fn sandbox_resolvers(egress_address: Option<&str>) -> Vec<String> {
+    match egress_address {
+        Some(egress) => vec![egress.to_string()],
+        None => vec!["8.8.8.8".to_string(), "8.8.4.4".to_string()],
+    }
+}
+
 /// Label that records which runtime a container was created with.
 pub const RUNTIME_LABEL: &str = "nordkraft.runtime";
 
@@ -325,7 +336,10 @@ pub struct ContainerManager {
     restart_policy: String,
     persistence: PersistenceManager,
     macvlan: MacvlanManager,
+    routed: RoutedNetwork,
     network_mode: NetworkMode,
+    /// The installation's egress server; sandboxes resolve through it.
+    egress_address: Option<String>,
     bridge_publish_addr: String,
     public_host: Option<String>,
     stop_timeout: u32,
@@ -378,7 +392,9 @@ impl ContainerManager {
             restart_policy: config.container_restart_policy.clone(),
             persistence: PersistenceManager::new(config.volume_quota),
             macvlan: MacvlanManager::with_defaults(),
+            routed: RoutedNetwork::default(),
             network_mode: config.network_mode,
+            egress_address: config.egress_address.clone(),
             bridge_publish_addr: config.bridge_publish_addr.clone(),
             public_host: config.public_host.clone(),
             stop_timeout: config.container_stop_timeout,
@@ -390,6 +406,16 @@ impl ContainerManager {
     /// sidecar. Called once at agent start.
     pub async fn reconcile_volume_quotas(&self) {
         self.persistence.reconcile_quotas().await;
+    }
+
+    /// The CNI network a user's containers are attached to in this node's
+    /// network mode (its name is also the directory of the IPAM state).
+    fn network_name_for_slot(&self, user_slot: i32) -> String {
+        if self.network_mode.is_routed() {
+            self.routed.network_name_for_slot(user_slot)
+        } else {
+            self.macvlan.network_name_for_slot(user_slot)
+        }
     }
 
     /// True when containers live behind nerdctl's default bridge with
@@ -515,7 +541,14 @@ impl ContainerManager {
         }
 
         let bridge = self.is_bridge();
+        let routed = self.network_mode.is_routed();
         let user_slot = user_slot.ok_or("user_slot required for network allocation")?;
+
+        if routed && enable_ipv6 {
+            let msg = "IPv6 is not available on this node (routed networking is IPv4 only)";
+            emit(&event_tx, &container_name, "failed", msg, false);
+            return Err(msg.into());
+        }
 
         if bridge {
             emit(
@@ -525,6 +558,23 @@ impl ContainerManager {
                 "Using bridge network with published ports",
                 true,
             );
+        } else if routed {
+            emit(
+                &event_tx,
+                &container_name,
+                "network",
+                "Setting up the routed link for the sandbox",
+                true,
+            );
+            self.routed.ensure_network_for_slot(user_slot).await?;
+            // The user's range must be in the worker ruleset before the
+            // sandbox exists. No ruleset, no sandbox.
+            if let Err(e) = crate::services::worker_ruleset::reconcile_now().await {
+                let msg = format!("worker ruleset could not be applied: {e}");
+                error!("🚫 {msg}");
+                emit(&event_tx, &container_name, "failed", &msg, false);
+                return Err(msg.into());
+            }
         } else {
             emit(
                 &event_tx,
@@ -608,6 +658,19 @@ impl ContainerManager {
                 self.bridge_publish_addr
             );
             allocated_ip.unwrap_or_default()
+        } else if routed {
+            // One point-to-point link to this node, with the allocated address.
+            let allocated_ip = allocated_ip.ok_or("allocated_ip required for routed networking")?;
+            args.extend(
+                self.routed
+                    .get_network_args_with_ipv4(user_slot, &allocated_ip),
+            );
+            info!(
+                "📡 Routed: {} with IPv4 {} on a link of its own",
+                self.routed.network_name_for_slot(user_slot),
+                allocated_ip
+            );
+            allocated_ip
         } else {
             // Attach to macvlan with static IPv4 + IPv6 SLAAC
             let allocated_ip = allocated_ip.ok_or("allocated_ip required for macvlan")?;
@@ -655,13 +718,9 @@ impl ContainerManager {
             args.extend_from_slice(&["--label".to_string(), format!("{key}={value}")]);
         }
 
-        // DNS configuration - use public DNS since we're on LAN
-        args.extend_from_slice(&[
-            "--dns".to_string(),
-            "8.8.8.8".to_string(),
-            "--dns".to_string(),
-            "8.8.4.4".to_string(),
-        ]);
+        for resolver in sandbox_resolvers(self.egress_address.as_deref()) {
+            args.extend_from_slice(&["--dns".to_string(), resolver]);
+        }
 
         // Port handling - NOTE: With macvlan, -p is INFORMATIONAL ONLY!
         // Containers are directly on the LAN, so ports are exposed directly.
@@ -965,7 +1024,7 @@ impl ContainerManager {
 
         // ========== SLAAC IPv6 ==========
         // Fetch the IPv6 address ASSIGNED BY THE ROUTER (not by us)
-        let final_ipv6 = if enable_ipv6 && bridge {
+        let final_ipv6 = if enable_ipv6 && (bridge || routed) {
             warn!("⚠️ IPv6 requested but not available in bridge mode — IPv4 only");
             None
         } else if enable_ipv6 {
@@ -1290,10 +1349,11 @@ impl ContainerManager {
             // Get IPv6 - try label first, then fetch live via SLAAC
             let ipv6_address = match self.get_label_value(&container, "ipv6_address") {
                 Some(ipv6) => Some(ipv6),
-                None => {
-                    // Fallback: fetch live from macvlan (SLAAC-assigned)
+                // Fallback: fetch live from macvlan (SLAAC-assigned)
+                None if self.network_mode == NetworkMode::Macvlan => {
                     self.macvlan.get_container_ipv6(&name).await.ok().flatten()
                 }
+                None => None,
             };
 
             let ipv6_enabled = self
@@ -1574,7 +1634,7 @@ impl ContainerManager {
         if let Some(ref ip) = container.unwrap().container_ip {
             // Use the macvlan network name for cleanup
             if let Some(slot) = user_slot {
-                let network_name = self.macvlan.network_name_for_slot(slot);
+                let network_name = self.network_name_for_slot(slot);
                 let cni_file = format!("/var/lib/cni/networks/{}/{}", network_name, ip);
                 match tokio::fs::remove_file(&cni_file).await {
                     Ok(_) => {
@@ -1643,7 +1703,7 @@ impl ContainerManager {
                 .map_err(|e| format!("rm -f {} failed: {}", c.name, e))?;
 
             if let Some(ip) = &c.container_ip {
-                let network_name = self.macvlan.network_name_for_slot(user_slot as i32);
+                let network_name = self.network_name_for_slot(user_slot as i32);
                 let cni_file = format!("/var/lib/cni/networks/{}/{}", network_name, ip);
                 match tokio::fs::remove_file(&cni_file).await {
                     Ok(_) => debug!("🧹 Cleaned CNI IPAM state {}", cni_file),
@@ -2401,5 +2461,16 @@ mod runtime_arg_tests {
             "/usr/local/bin/runsc"
         )
         .is_empty());
+    }
+}
+
+#[cfg(test)]
+mod resolver_tests {
+    use super::*;
+
+    #[test]
+    fn sandboxes_resolve_through_egress_when_there_is_one() {
+        assert_eq!(sandbox_resolvers(Some("10.0.2.40")), ["10.0.2.40"]);
+        assert_eq!(sandbox_resolvers(None), ["8.8.8.8", "8.8.4.4"]);
     }
 }

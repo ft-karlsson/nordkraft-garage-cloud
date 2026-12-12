@@ -12,3 +12,4 @@ dist/
 build_push_to_ry-1.sh
 .deploy.log
 nordkraft-meterd/target/
+nordkraft-egressd/target/
