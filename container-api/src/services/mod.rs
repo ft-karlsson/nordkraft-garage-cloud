@@ -26,6 +26,7 @@ pub mod pfsense_client;
 pub mod placement;
 pub mod reaper;
 pub mod route_manager;
+pub mod routed_network;
 pub mod tenant_purge;
 pub mod verification;
 pub mod volume_backup;

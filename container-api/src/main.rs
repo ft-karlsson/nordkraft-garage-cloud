@@ -452,8 +452,12 @@ async fn ensure_agent_vpn_routes(
 
     // Get config values with defaults
     let controller_ip = std::env::var("CONTROLLER_IP").unwrap_or_else(|_| "10.0.0.200".to_string());
-    let interface =
-        std::env::var("AGENT_NETWORK_INTERFACE").unwrap_or_else(|_| "enp0s31f6".to_string());
+    // AGENT_INTERFACE is what the installer writes; AGENT_NETWORK_INTERFACE is
+    // the older name and still wins when set.
+    let interface = std::env::var("AGENT_NETWORK_INTERFACE")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| config.agent_interface.clone());
 
     // VPN network route (for return traffic to VPN clients)
     add_route_if_missing(
@@ -1350,11 +1354,31 @@ async fn rocket() -> _ {
         // Backup snapshots left behind by a crash mid-export
         services::volume_backup::sweep_stale_snapshots().await;
 
-        // Setup macvlan shim + routes (so containers are reachable)
-        // This is idempotent - safe to run every boot
-        if let Err(e) = ensure_agent_macvlan_setup(&macvlan_manager, &config).await {
-            error!("❌ WARNING: Macvlan setup failed: {}", e);
-            // Don't panic - containers may still work if setup was manual
+        if config.network_mode.is_routed() {
+            // Routed networking: no shims, no macvlan. The node is a router
+            // for its sandboxes, so it must forward; each sandbox's /32 route
+            // comes and goes with its link.
+            if config.mode.is_agent() {
+                match services::routed_network::ensure_ip_forward().await {
+                    Ok(true) => warn!(
+                        "⚠️ net.ipv4.ip_forward was off; switched on. Persist it in /etc/sysctl.d \
+                         (install-node.sh --network routed does)"
+                    ),
+                    Ok(false) => {}
+                    Err(e) => {
+                        error!("❌ CRITICAL: cannot enable IPv4 forwarding: {}", e);
+                        panic!("A routed node cannot reach its sandboxes without forwarding");
+                    }
+                }
+                info!("🛣️ Routed networking: one link and one /32 route per sandbox");
+            }
+        } else {
+            // Setup macvlan shim + routes (so containers are reachable)
+            // This is idempotent - safe to run every boot
+            if let Err(e) = ensure_agent_macvlan_setup(&macvlan_manager, &config).await {
+                error!("❌ WARNING: Macvlan setup failed: {}", e);
+                // Don't panic - containers may still work if setup was manual
+            }
         }
     }
 
