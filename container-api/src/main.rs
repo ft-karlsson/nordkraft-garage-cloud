@@ -62,10 +62,17 @@ impl AppState {
             );
         }
         let route_manager = Arc::new(StaticRouteManager::new());
-        let exec = Arc::new(stream::containerd_exec::ContainerdExec::new(
+        let exec = stream::containerd_exec::ContainerdExec::new(
             &config.containerd_socket,
             &config.containerd_namespace,
-        ));
+        );
+        let exec = Arc::new(
+            if config.mode.is_agent() && config.runtime == config::Runtime::Gvisor {
+                exec.with_gvisor(&config.runsc_path)
+            } else {
+                exec
+            },
+        );
 
         Self {
             config,

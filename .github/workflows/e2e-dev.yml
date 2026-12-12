@@ -103,47 +103,6 @@ jobs:
             sleep 1
           done
 
-      # TEMPORARY, to be removed: find out how a process started with exec can
-      # be killed under gVisor. Round 2: `runsc debug --ps` lists the processes
-      # inside the sandbox; which of them were started with exec, and does
-      # `runsc kill --pid` or a signal to the host-side runsc-exec end them?
-      - name: gVisor probe (exec kill)
-        if: matrix.runtime == 'gvisor'
-        continue-on-error: true
-        run: |
-          set +e
-          R="sudo /usr/local/bin/runsc --root /run/containerd/runc/default"
-          T=/run/containerd/io.containerd.runtime.v2.task/default
-          sudo nerdctl pull -q nginx:alpine >/dev/null 2>&1
-          sudo nerdctl run -d --name probe --runtime /usr/local/bin/runsc nginx:alpine >/dev/null
-          ID=$(sudo nerdctl inspect --format '{{.Id}}' probe)
-          inside() { $R debug --ps "$ID" 2>&1 | grep -v '^Note:'; }
-          echo "── inside, before any exec";  inside
-          sudo nerdctl exec -d probe sleep 300
-          sudo nerdctl exec -d probe sleep 301
-          sudo nerdctl exec -d probe sh -c 'sleep 302; true'
-          sleep 2
-          echo "── inside, after three execs (raw)"; inside
-          echo "── the same as pid ppid cmd";        inside | jq -r '.[] | "\(.PID) \(.PPID) \(.Cmd)"' 2>&1 | head -40
-          echo "── host side"
-          for f in $(sudo ls $T/"$ID"/ | grep '^exec-.*\.pid$'); do
-            HP=$(sudo cat $T/"$ID"/"$f"); echo "$f host pid $HP: $(ps -o args= -p "$HP" | grep -o -- '--pid-file.*' | cut -c1-200)"
-          done
-          K=$(inside | jq -r '[.[] | select(.Cmd=="sleep")] | max_by(.PID) | .PID' 2>/dev/null)
-          echo "── runsc kill --pid $K (the newest sleep, pid as seen inside)"
-          $R kill --pid "$K" "$ID" KILL; echo "exit=$?"
-          sleep 1; inside | jq -r '.[] | "\(.PID) \(.PPID) \(.Cmd)"' 2>&1 | head -40
-          echo "── which host-side runsc-exec are left"
-          for f in $(sudo ls $T/"$ID"/ | grep '^exec-.*\.pid$'); do
-            HP=$(sudo cat $T/"$ID"/"$f"); echo "$HP: $(ps -o stat=,args= -p "$HP" | cut -c1-40)"
-          done
-          FIRST=$(sudo cat $T/"$ID"/"$(sudo ls $T/"$ID"/ | grep '^exec-.*\.pid$' | head -1)")
-          echo "── SIGKILL to host-side runsc-exec $FIRST"
-          sudo kill -KILL "$FIRST"; echo "exit=$?"
-          sleep 1; inside | jq -r '.[] | "\(.PID) \(.PPID) \(.Cmd)"' 2>&1 | head -40
-          sudo nerdctl rm -f probe >/dev/null 2>&1; sudo nerdctl rm -f probe >/dev/null 2>&1
-          true
-
       - name: WebSocket client for the PTY check
         run: pip3 install --quiet --break-system-packages websockets
 
