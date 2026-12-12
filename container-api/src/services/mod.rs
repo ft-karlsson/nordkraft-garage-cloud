@@ -31,3 +31,4 @@ pub mod tenant_purge;
 pub mod verification;
 pub mod volume_backup;
 pub mod volume_quota;
+pub mod worker_ruleset;

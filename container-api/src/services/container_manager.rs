@@ -567,6 +567,14 @@ impl ContainerManager {
                 true,
             );
             self.routed.ensure_network_for_slot(user_slot).await?;
+            // The user's range must be in the worker ruleset before the
+            // sandbox exists. No ruleset, no sandbox.
+            if let Err(e) = crate::services::worker_ruleset::reconcile_now().await {
+                let msg = format!("worker ruleset could not be applied: {e}");
+                error!("🚫 {msg}");
+                emit(&event_tx, &container_name, "failed", &msg, false);
+                return Err(msg.into());
+            }
         } else {
             emit(
                 &event_tx,

@@ -1371,6 +1371,27 @@ async fn rocket() -> _ {
                     }
                 }
                 info!("🛣️ Routed networking: one link and one /32 route per sandbox");
+
+                if matches!(config.mode, config::OperationMode::Agent) {
+                    let ruleset = Arc::new(services::worker_ruleset::WorkerRuleset::new(
+                        &config.agent_interface,
+                        &config.vpn_network,
+                        config.egress_address.as_deref(),
+                    ));
+                    if let Err(e) = services::worker_ruleset::start(ruleset).await {
+                        error!("❌ CRITICAL: worker ruleset not applied: {}", e);
+                        panic!("A routed worker without its ruleset forwards everything");
+                    }
+                } else {
+                    // A hybrid node already has the controller's forward chain
+                    // (policy drop), which knows nothing of sandbox-initiated
+                    // traffic.
+                    warn!(
+                        "⚠️ NETWORK_MODE=routed on a hybrid node: sandboxes can be reached, \
+                         but nothing they start themselves is forwarded. \
+                         Run the controller and the worker on separate servers."
+                    );
+                }
             }
         } else {
             // Setup macvlan shim + routes (so containers are reachable)

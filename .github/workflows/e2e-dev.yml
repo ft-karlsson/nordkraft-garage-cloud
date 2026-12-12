@@ -55,7 +55,7 @@ jobs:
       - name: nft syntax check of generated rulesets
         run: |
           sudo apt-get install -y -qq nftables >/dev/null
-          for f in tests/snapshots/nft-ruleset-*.nft; do sudo nft -c -f "$f"; done
+          for f in tests/snapshots/nft-*.nft; do sudo nft -c -f "$f"; done
 
   e2e:
     name: Install dev node + smoke test (${{ matrix.runtime }})
