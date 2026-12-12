@@ -4,6 +4,7 @@
   "mode": "hybrid",
   "network_mode": "bridge",
   "node_id": "<var>",
+  "runtime": "<var>",
   "status": "online",
   "timestamp": "<var>",
   "version": "<var>"

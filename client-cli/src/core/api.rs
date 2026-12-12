@@ -536,6 +536,12 @@ pub(crate) struct NodeInfo {
     pub(crate) port: Option<u16>,
     pub(crate) status: String,
     pub(crate) last_heartbeat: Option<String>,
+    /// What isolates containers on the node, and how they are networked.
+    /// Absent until the node's agent has reported them.
+    #[serde(default)]
+    pub(crate) runtime: Option<String>,
+    #[serde(default)]
+    pub(crate) network_mode: Option<String>,
 }
 
 // Status
@@ -551,6 +557,8 @@ pub(crate) struct StatusResponse {
     pub(crate) mode: Option<String>,
     #[serde(default)]
     pub(crate) dev: Option<bool>,
+    #[serde(default)]
+    pub(crate) runtime: Option<String>,
     #[serde(default)]
     pub(crate) network_mode: Option<String>,
     #[serde(default)]

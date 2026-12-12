@@ -102,7 +102,20 @@ pub fn state_name(status: i32) -> &'static str {
 /// Agent side, every heartbeat: the node's own numbers from procfs and the
 /// latest container state snapshot, added to the heartbeat's metrics. Cheap
 /// (four file reads and a clone), so it runs whether or not the sampler does.
+/// The node's runtime and network mode, set once at start on nodes that run
+/// containers. Every heartbeat carries them, so the controller can show per
+/// node what actually isolates the containers there.
+static ISOLATION: std::sync::OnceLock<(&'static str, &'static str)> = std::sync::OnceLock::new();
+
+pub fn set_isolation(runtime: &'static str, network_mode: &'static str) {
+    let _ = ISOLATION.set((runtime, network_mode));
+}
+
 pub fn fill_heartbeat(m: &mut crate::services::nats_service::NodeMetrics, uplink_iface: &str) {
+    if let Some((runtime, network_mode)) = ISOLATION.get() {
+        m.runtime = Some(runtime.to_string());
+        m.network_mode = Some(network_mode.to_string());
+    }
     if let Some((a, b, c)) = host::loadavg() {
         m.load_1 = Some(a);
         m.load_5 = Some(b);

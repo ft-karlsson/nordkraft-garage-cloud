@@ -12,7 +12,7 @@
 //     - SLAAC IPv6:  router assigns)
 //     - Parent interface: set by env
 
-use crate::config::{AppConfig, NetworkMode};
+use crate::config::{AppConfig, NetworkMode, Runtime};
 use crate::models::SandboxSpec;
 use crate::models::{ContainerInfo, PortMapping, PortSpec, RegistryAuth};
 use crate::services::macvlan_manager::MacvlanManager;
@@ -247,10 +247,81 @@ fn pick_host_port(
         .unwrap_or(wanted)
 }
 
+/// Does the runtime still know a container by this name or id?
+async fn container_exists(runtime_binary: &str, container: &str) -> bool {
+    tokio::process::Command::new(runtime_binary)
+        .args(["inspect", "--format", "{{.Id}}", container])
+        .output()
+        .await
+        .map(|o| o.status.success())
+        .unwrap_or(false)
+}
+
+/// `rm -f` a container and make sure it is gone.
+///
+/// One `nerdctl rm -f` is not always enough: under gVisor it kills a running
+/// container and exits 0, yet leaves the container behind as "Exited (137)".
+/// Removing that stopped container then works. So: remove, look, and remove
+/// again if it is still there. `Err` carries what the runtime said last.
+pub async fn force_remove(
+    runtime_binary: &str,
+    container: &str,
+    volumes: bool,
+) -> Result<(), String> {
+    let mut args = vec!["rm", "-f"];
+    if volumes {
+        args.push("-v");
+    }
+    args.push(container);
+
+    let mut last = String::new();
+    for attempt in 0..3u64 {
+        if attempt > 0 {
+            tokio::time::sleep(std::time::Duration::from_millis(300 * attempt)).await;
+        }
+        match tokio::process::Command::new(runtime_binary)
+            .args(&args)
+            .output()
+            .await
+        {
+            Ok(out) => last = String::from_utf8_lossy(&out.stderr).trim().to_string(),
+            Err(e) => return Err(format!("{runtime_binary} could not be run: {e}")),
+        }
+        if !container_exists(runtime_binary, container).await {
+            if attempt > 0 {
+                debug!("{container}: gone after {} removals", attempt + 1);
+            }
+            return Ok(());
+        }
+    }
+    Err(if last.is_empty() {
+        "still present after three removals".to_string()
+    } else {
+        last
+    })
+}
+
+/// Label that records which runtime a container was created with.
+pub const RUNTIME_LABEL: &str = "nordkraft.runtime";
+
+/// The `nerdctl run` arguments that select the runtime.
+///
+/// gVisor is given as the path to `runsc`, which runs it under containerd's
+/// ordinary shim. gVisor's own shim (`io.containerd.runsc.v1`) cannot open
+/// the `binary://` log address nerdctl gives every detached container.
+pub fn runtime_args(runtime: Runtime, kata_class: &str, runsc_path: &str) -> Vec<String> {
+    match runtime {
+        Runtime::Kata => vec!["--runtime".to_string(), kata_class.to_string()],
+        Runtime::Gvisor => vec!["--runtime".to_string(), runsc_path.to_string()],
+        Runtime::Runc => Vec::new(),
+    }
+}
+
 pub struct ContainerManager {
     runtime_binary: String, // "nerdctl" or "podman"
-    use_kata: bool,
+    runtime: Runtime,
     kata_runtime_class: String,
+    runsc_path: String,
     restart_policy: String,
     persistence: PersistenceManager,
     macvlan: MacvlanManager,
@@ -264,27 +335,33 @@ pub struct ContainerManager {
 
 impl ContainerManager {
     pub fn new(config: &AppConfig) -> Self {
-        // Determine if we should use Kata
-        // Default ON for agent/hybrid, but can be overridden
-        let is_agent = config.mode.is_agent();
-        let use_kata = if config.disable_kata {
-            info!("⚠️ Kata explicitly DISABLED via DISABLE_KATA=true");
-            false
-        } else if is_agent && config.use_kata {
-            // Check if Kata is actually available
-            if Self::check_kata_available(&config.container_runtime) {
-                info!("🛡️ Kata Containers ENABLED (VM-level isolation)");
-                // Run comprehensive setup validation
-                log_kata_setup_status();
-                true
-            } else {
-                warn!("⚠️ Kata requested but not available - using container isolation");
-                false
+        // The runtime is an explicit choice. A node that runs containers
+        // either provides it or refuses to start: there is no fallback to a
+        // weaker runtime, because nobody would notice it had happened.
+        let runtime = config.runtime;
+        if config.mode.is_agent() {
+            if let Err(problem) = Self::check_runtime(config) {
+                error!(
+                    "❌ RUNTIME={} cannot be provided: {problem}",
+                    runtime.as_str()
+                );
+                error!("   Fix the node, or choose another runtime with RUNTIME=kata|gvisor|runc");
+                std::process::exit(1);
             }
-        } else {
-            info!("📦 Using standard container runtime (no Kata)");
-            false
-        };
+            match runtime {
+                Runtime::Kata => {
+                    info!("🛡️ Runtime: kata (a micro-VM per container)");
+                    log_kata_setup_status();
+                }
+                Runtime::Gvisor => info!(
+                    "🛡️ Runtime: gvisor (a user-space kernel per container, {})",
+                    config.runsc_path
+                ),
+                Runtime::Runc => {
+                    warn!("⚠️ Runtime: runc (plain containers, no sandbox around them)")
+                }
+            }
+        }
 
         match &config.rootfs_snapshotter {
             Some(s) => {
@@ -295,8 +372,9 @@ impl ContainerManager {
 
         Self {
             runtime_binary: config.container_runtime.clone(),
-            use_kata,
+            runtime,
             kata_runtime_class: config.kata_runtime_class.clone(),
+            runsc_path: config.runsc_path.clone(),
             restart_policy: config.container_restart_policy.clone(),
             persistence: PersistenceManager::new(config.volume_quota),
             macvlan: MacvlanManager::with_defaults(),
@@ -329,6 +407,41 @@ impl ContainerManager {
             "127.0.0.1"
         } else {
             &self.bridge_publish_addr
+        }
+    }
+
+    /// The runtime this node isolates containers with.
+    pub fn runtime(&self) -> Runtime {
+        self.runtime
+    }
+
+    /// Can this node provide the configured runtime? `Err` says what is missing.
+    fn check_runtime(config: &AppConfig) -> Result<(), String> {
+        match config.runtime {
+            Runtime::Runc => Ok(()),
+            Runtime::Kata => {
+                if Self::check_kata_available(&config.container_runtime) {
+                    Ok(())
+                } else {
+                    Err("Kata is not installed (no /opt/kata/bin/kata-runtime, \
+                         and /etc/containerd/config.toml does not register it)"
+                        .to_string())
+                }
+            }
+            Runtime::Gvisor => {
+                let path = &config.runsc_path;
+                if !std::path::Path::new(path).is_file() {
+                    return Err(format!("{path} does not exist (RUNSC_PATH)"));
+                }
+                match std::process::Command::new(path).arg("--version").output() {
+                    Ok(out) if out.status.success() => Ok(()),
+                    Ok(out) => Err(format!(
+                        "`{path} --version` failed: {}",
+                        String::from_utf8_lossy(&out.stderr).trim()
+                    )),
+                    Err(e) => Err(format!("{path} cannot be run: {e}")),
+                }
+            }
         }
     }
 
@@ -511,10 +624,11 @@ impl ContainerManager {
             allocated_ip
         };
 
-        // Add Kata runtime if enabled
-        if self.use_kata {
-            args.extend_from_slice(&["--runtime".to_string(), self.kata_runtime_class.clone()]);
-        }
+        args.extend(runtime_args(
+            self.runtime,
+            &self.kata_runtime_class,
+            &self.runsc_path,
+        ));
 
         // Labels for ownership tracking
         args.extend_from_slice(&[
@@ -532,6 +646,8 @@ impl ContainerManager {
             format!("user_slot={}", user_slot),
             "--label".to_string(),
             format!("user_subnet={}", user_subnet),
+            "--label".to_string(),
+            format!("{}={}", RUNTIME_LABEL, self.runtime.as_str()),
         ]);
         // Lifecycle lives on the container itself (the agent has no database):
         // the reaper reads these labels. Seconds, 0 = never.
@@ -614,15 +730,14 @@ impl ContainerManager {
 
         // Persistent volume
         if enable_persistence {
-            if self.use_kata {
+            if self.runtime == Runtime::Kata {
                 let (volumes_ok, issues) = validate_kata_volume_support();
 
                 if !volumes_ok {
                     let issue_list = issues.join("\n  ");
                     return Err(format!(
                         "Cannot enable persistence with Kata - virtio-fs not properly configured:\n  {}\n\n\
-                         Fix the issues above, or disable Kata for this deployment:\n  \
-                         DISABLE_KATA=true or deploy without --persistence",
+                         Fix the issues above, or deploy without --persistence",
                         issue_list
                     ).into());
                 }
@@ -658,7 +773,7 @@ impl ContainerManager {
                     args.extend(mount_args);
                     mounted_paths.push(container_mount_path.to_string());
 
-                    if self.use_kata {
+                    if self.runtime == Runtime::Kata {
                         info!(
                             "📁 Kata volume (virtio-fs validated): {} -> {}",
                             host_volume_path, container_mount_path
@@ -800,10 +915,7 @@ impl ContainerManager {
             if let Some(msg) = arch_mismatch_message(&platform, host_oci_arch()) {
                 error!("{} ({})", msg, image);
                 emit(&event_tx, &container_name, "failed", &msg, false);
-                let _ = tokio::process::Command::new(&self.runtime_binary)
-                    .args(["rm", "-f", "-v", &container_name])
-                    .output()
-                    .await;
+                let _ = force_remove(&self.runtime_binary, &container_name, true).await;
                 return Err(msg.into());
             }
         }
@@ -818,10 +930,7 @@ impl ContainerManager {
                 let reason = self.describe_start_failure(&container_name).await;
                 error!("Failed to get IPv4 from container: {}. Removing...", reason);
                 emit(&event_tx, &container_name, "failed", &reason, false);
-                let _ = tokio::process::Command::new(&self.runtime_binary)
-                    .args(["rm", "-f", "-v", &container_name])
-                    .output()
-                    .await;
+                let _ = force_remove(&self.runtime_binary, &container_name, true).await;
                 return Err(reason.into());
             }
         };
@@ -844,10 +953,7 @@ impl ContainerManager {
                 ),
                 false,
             );
-            let _ = tokio::process::Command::new(&self.runtime_binary)
-                .args(["rm", "-f", "-v", &container_name])
-                .output()
-                .await;
+            let _ = force_remove(&self.runtime_binary, &container_name, true).await;
             return Err(format!(
                 "IP assignment failed: expected {} but got {}. \
                  Possible IP conflict or exhausted subnet.",
@@ -891,8 +997,11 @@ impl ContainerManager {
         };
 
         info!(
-            "✅ Deployed container: {} with IPv4: {}, IPv6: {:?}, Kata: {}",
-            container_name, container_ip, final_ipv6, self.use_kata
+            "✅ Deployed container: {} with IPv4: {}, IPv6: {:?}, runtime: {}",
+            container_name,
+            container_ip,
+            final_ipv6,
+            self.runtime.as_str()
         );
 
         emit(
@@ -900,8 +1009,9 @@ impl ContainerManager {
             &container_name,
             "running",
             &format!(
-                "Container running at {} (Kata: {})",
-                container_ip, self.use_kata
+                "Container running at {} (runtime: {})",
+                container_ip,
+                self.runtime.as_str()
             ),
             true,
         );
@@ -1032,21 +1142,9 @@ impl ContainerManager {
                 }
             }
         }
-        let mut rm = vec!["rm", "-f"];
-        if remove_volumes {
-            rm.push("-v");
-        }
-        rm.push(container_name);
-        let out = tokio::process::Command::new(&self.runtime_binary)
-            .args(&rm)
-            .output()
-            .await?;
-        if !out.status.success() {
-            let stderr = String::from_utf8_lossy(&out.stderr);
-            if !stderr.contains("No such container") {
-                return Err(format!("rm {}: {}", container_name, stderr.trim()).into());
-            }
-        }
+        force_remove(&self.runtime_binary, container_name, remove_volumes)
+            .await
+            .map_err(|e| format!("rm {}: {}", container_name, e))?;
         Ok(())
     }
 
@@ -1469,17 +1567,7 @@ impl ContainerManager {
         }
 
         // Remove container
-        let output = tokio::process::Command::new(&self.runtime_binary)
-            .args(["rm", "-f", "-v", &container_name])
-            .output()
-            .await?;
-
-        if !output.status.success() {
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            if !stderr.contains("No such container") {
-                return Err(stderr.into());
-            }
-        }
+        force_remove(&self.runtime_binary, &container_name, true).await?;
 
         // ========== CNI IPAM STATE CLEANUP ==========
         // Clean up CNI host-local IPAM state file to keep DB and CNI in sync
@@ -1550,16 +1638,9 @@ impl ContainerManager {
         let mut removed = Vec::new();
 
         for c in &containers {
-            let output = tokio::process::Command::new(&self.runtime_binary)
-                .args(["rm", "-f", "-v", &c.name])
-                .output()
-                .await?;
-            if !output.status.success() {
-                let stderr = String::from_utf8_lossy(&output.stderr);
-                if !stderr.contains("No such container") {
-                    return Err(format!("rm -f {} failed: {}", c.name, stderr.trim()).into());
-                }
-            }
+            force_remove(&self.runtime_binary, &c.name, true)
+                .await
+                .map_err(|e| format!("rm -f {} failed: {}", c.name, e))?;
 
             if let Some(ip) = &c.container_ip {
                 let network_name = self.macvlan.network_name_for_slot(user_slot as i32);
@@ -1757,18 +1838,22 @@ impl ContainerManager {
         let config = &c["Config"];
         let host_config = &c["HostConfig"];
 
-        // Runtime: nerdctl doesn't expose runtime in HostConfig like Docker does.
-        // Kata Containers is detectable via the tap0_kata network interface it creates.
-        let runtime = {
-            let networks = &c["NetworkSettings"]["Networks"];
-            let is_kata = networks
-                .as_object()
-                .map(|nets| nets.keys().any(|k| k.contains("kata")))
-                .unwrap_or(false);
-            if is_kata {
-                "io.containerd.kata.v2".to_string()
-            } else {
-                "runc".to_string()
+        // Runtime: the label written at deploy. nerdctl doesn't expose the
+        // runtime in HostConfig like Docker does, so containers from before
+        // the label existed fall back to the tap0_kata interface Kata creates.
+        let runtime = match config["Labels"][RUNTIME_LABEL].as_str() {
+            Some(labelled) => labelled.to_string(),
+            None => {
+                let networks = &c["NetworkSettings"]["Networks"];
+                let is_kata = networks
+                    .as_object()
+                    .map(|nets| nets.keys().any(|k| k.contains("kata")))
+                    .unwrap_or(false);
+                if is_kata {
+                    "kata".to_string()
+                } else {
+                    "runc".to_string()
+                }
             }
         };
 
@@ -2107,7 +2192,7 @@ pub fn log_kata_setup_status() {
             error!("   {}", issue);
         }
         error!("   Deployments with persistence=true will have EMPTY volumes!");
-        error!("   Either fix the issues above or set DISABLE_KATA=true");
+        error!("   Fix the issues above, or choose another runtime with RUNTIME=");
     }
 }
 
@@ -2278,5 +2363,43 @@ mod image_volume_tests {
         );
         assert_eq!(clean_runtime_error("  \nsomething odd\n"), "something odd");
         assert_eq!(clean_runtime_error(""), "Unknown error");
+    }
+}
+
+#[cfg(test)]
+mod runtime_arg_tests {
+    use super::*;
+
+    #[test]
+    fn kata_is_selected_by_its_runtime_class() {
+        assert_eq!(
+            runtime_args(
+                Runtime::Kata,
+                "io.containerd.kata.v2",
+                "/usr/local/bin/runsc"
+            ),
+            ["--runtime", "io.containerd.kata.v2"]
+        );
+    }
+
+    #[test]
+    fn gvisor_is_selected_by_the_path_to_runsc_not_by_its_shim() {
+        let args = runtime_args(
+            Runtime::Gvisor,
+            "io.containerd.kata.v2",
+            "/opt/gvisor/runsc",
+        );
+        assert_eq!(args, ["--runtime", "/opt/gvisor/runsc"]);
+        assert!(!args.iter().any(|a| a.contains("io.containerd.runsc")));
+    }
+
+    #[test]
+    fn runc_adds_nothing() {
+        assert!(runtime_args(
+            Runtime::Runc,
+            "io.containerd.kata.v2",
+            "/usr/local/bin/runsc"
+        )
+        .is_empty());
     }
 }

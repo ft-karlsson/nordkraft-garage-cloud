@@ -26,6 +26,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::{mpsc, Mutex, OnceCell};
 use tracing::{debug, warn};
 
+use super::gvisor_procs::{started_between, GvisorProcs};
 use super::protocol::{Resize, STDERR, STDOUT};
 
 const FIFO_ROOT: &str = "/run/nordkraft/exec";
@@ -69,6 +70,10 @@ struct ProcInner {
     fifo_dir: PathBuf,
     tty: bool,
     exit: Mutex<Option<i32>>,
+    /// gVisor only: how to signal inside the sandbox, and the process group
+    /// this exec started there (set once, right after the start).
+    gvisor: Option<Arc<GvisorProcs>>,
+    sandbox_pgid: std::sync::OnceLock<u32>,
 }
 
 /// Lazily-connected containerd client, shared by every session on this node.
@@ -79,6 +84,8 @@ pub struct ContainerdExec {
     ns: String,
     channel: OnceCell<Channel>,
     activity: std::sync::Mutex<std::collections::HashMap<String, std::time::Instant>>,
+    /// Set on nodes whose runtime is gVisor.
+    gvisor: Option<Arc<GvisorProcs>>,
 }
 
 impl ContainerdExec {
@@ -88,7 +95,15 @@ impl ContainerdExec {
             ns: namespace.into(),
             channel: OnceCell::new(),
             activity: std::sync::Mutex::new(std::collections::HashMap::new()),
+            gvisor: None,
         }
+    }
+
+    /// This node runs containers under gVisor: signal exec'd processes inside
+    /// the sandbox (see [`super::gvisor_procs`]).
+    pub fn with_gvisor(mut self, runsc_path: &str) -> Self {
+        self.gvisor = Some(Arc::new(GvisorProcs::new(runsc_path, &self.ns)));
+        self
     }
 
     /// Record that a session used this container just now.
@@ -322,7 +337,19 @@ impl ContainerdExec {
             fifo_dir: fifo_dir.clone(),
             tty: spec.tty,
             exit: Mutex::new(None),
+            gvisor: self.gvisor.clone(),
+            sandbox_pgid: std::sync::OnceLock::new(),
         });
+
+        // gVisor: one start at a time per container, and a look at the
+        // sandbox before it, so the process this start adds can be told apart.
+        let (_start_guard, leaders_before) = match &self.gvisor {
+            Some(g) => {
+                let guard = g.start_lock(&container_id).await;
+                (Some(guard), g.exec_leaders(&container_id).await)
+            }
+            None => (None, None),
+        };
 
         let created = tasks.exec(with_ns(exec_req, &self.ns)).await;
         if let Err(e) = created {
@@ -373,6 +400,15 @@ impl ContainerdExec {
                 return Err("exec: shim did not attach stdio within 15s".into());
             }
         };
+
+        if let (Some(g), Some(before)) = (&self.gvisor, &leaders_before) {
+            if let Some(after) = g.exec_leaders(&container_id).await {
+                if let Some(pgid) = started_between(before, &after) {
+                    let _ = inner.sandbox_pgid.set(pgid);
+                }
+            }
+        }
+        drop(_start_guard);
 
         debug!("exec {exec_id} started in {container_id}");
 
@@ -484,6 +520,16 @@ impl ProcInner {
     }
 
     async fn kill(&self, signal: i32) -> Result<(), ExecError> {
+        // gVisor: the shim would only signal a helper outside the sandbox.
+        if let (Some(g), Some(pgid)) = (&self.gvisor, self.sandbox_pgid.get()) {
+            match g.signal_group(&self.container_id, *pgid, signal).await {
+                Ok(()) => return Ok(()),
+                Err(e) => debug!(
+                    "exec {}: signal inside the sandbox failed: {e}",
+                    self.exec_id
+                ),
+            }
+        }
         let mut tasks = self.tasks.clone();
         tasks
             .kill(with_ns(

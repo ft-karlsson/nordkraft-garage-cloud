@@ -16,7 +16,7 @@ One installer. Ubuntu 22.04 / 24.04, x86_64 or aarch64.
 | WireGuard | no — anyone who can reach the port is the dev user | yes, API is WireGuard-only | yes |
 | NATS | no | yes | client → controller |
 | Networking | bridge, ports published on the host | macvlan, containers get LAN IPs | macvlan |
-| Kata isolation | no | `--kata` | `--kata` |
+| Isolation (`--runtime`) | runc | `kata`, `gvisor` or `runc` | `kata`, `gvisor` or `runc` |
 | Postgres | local, `nordkraft:nordkraft` | local, random password | none |
 
 The server applies the database schema itself on first start (it is embedded
@@ -70,7 +70,7 @@ curl -X DELETE http://127.0.0.1:8001/api/containers/<name>
 ```
 
 What `nordkraft-node --dev` actually does (see `container-api/src/config.rs`,
-`apply_dev_preset`): `DEV_MODE=true NATS_ENABLED=false DISABLE_KATA=true
+`apply_dev_preset`): `DEV_MODE=true NATS_ENABLED=false RUNTIME=runc
 NETWORK_MODE=bridge BIND_ADDRESS=127.0.0.1`, plus an auto-seeded dev user,
 garage and node. Every value is only a default — anything set in
 `/etc/nordkraft/config.env` wins.
@@ -159,7 +159,7 @@ configs with `BIND_ADDRESS=127.0.0.1` (or another port) need
 --mode hybrid|controller|agent   default hybrid
 --dev                   dev preset (implies hybrid)
 --controller <ip>       agent only
---kata                  install Kata Containers (VM isolation)
+--runtime kata|gvisor|runc   what isolates containers (default runc); --kata = --runtime kata
 --binary <path>         use a local build instead of a GitHub release
 --build-from <repo>     build container-api from a checkout (installs rustup + gcc)
 --version <tag>         pin a release
