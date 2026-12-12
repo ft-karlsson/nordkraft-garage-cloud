@@ -13,6 +13,8 @@
 #
 #   IMAGE   image to deploy (default nginx:alpine; must serve HTTP on :80)
 #   EXPECT  string the served page must contain (default "nginx")
+#   EXPECT_RUNTIME   runtime the node must report and containers must run under
+#           (default runc; gvisor also checks the kernel inside a container)
 #   RESET   command that resets the node (default: sudo install-node.sh --dev --reset)
 #   SNAP    directory with JSON snapshots to compare against (default tests/snapshots)
 #   UPDATE_SNAPSHOTS=1   rewrite snapshots instead of comparing
@@ -25,6 +27,7 @@ API="${API:-http://127.0.0.1:8001/api}"
 HOST="${HOST:-127.0.0.1}"
 IMAGE="${IMAGE:-nginx:alpine}"
 EXPECT="${EXPECT:-nginx}"
+EXPECT_RUNTIME="${EXPECT_RUNTIME:-runc}"
 RESET="${RESET:-sudo bash $HERE/install-node.sh --dev --reset}"
 SNAP="${SNAP:-$HERE/../tests/snapshots}"
 
@@ -71,7 +74,7 @@ norm() {
           select(.key | test("^(nerdctl|containerd\\.io|io\\.containerd)[/.]") | not)
           | if (.key | IN("timestamp","created_at","updated_at","started_at","finished_at",
                           "container_id","name","container_name","hostname","container_ip","image","app_image",
-                          "version","node_id","log-uri","state-dir")) then .value = "<var>"
+                          "version","node_id","log-uri","state-dir","runtime")) then .value = "<var>"
             elif (.key == "access_url" or .key == "access_urls" or .key == "ipv6_url") then .value = "<var>"
             elif (.key == "env_vars" and (.value | type) == "array") then
               .value = (.value | map(split("=")[0]) | map(select(. != "HOSTNAME")) | sort)
@@ -102,6 +105,7 @@ wait_api
 ST=$(curl -fsS "$API/status")
 [[ "$(jq -r .dev <<<"$ST")" == "true" ]] && ok "node is in dev mode" || fail "node is not in dev mode" "$ST"
 [[ "$(jq -r .network_mode <<<"$ST")" == "bridge" ]] && ok "bridge networking" || fail "expected bridge networking" "$ST"
+[[ "$(jq -r .runtime <<<"$ST")" == "$EXPECT_RUNTIME" ]] && ok "node reports runtime $EXPECT_RUNTIME" || fail "expected runtime $EXPECT_RUNTIME" "$ST"
 snapshot status <<<"$ST"
 
 "$NK" --json status | jq -e '.status == "online"' >/dev/null && ok "CLI reaches the API" || fail "CLI cannot reach the API" "$("$NK" status 2>&1 | head -3)"
@@ -147,6 +151,12 @@ wait_http "$URL1" && ok "served again after start, same URL" || fail "not served
 step "4 · inspect + REST direct"
 INS=$(curl -fsS "$API/containers/$N1")
 [[ "$(jq -r .status <<<"$INS")" == "running" ]] && ok "inspect: running" || fail "inspect status" "$INS"
+[[ "$(jq -r .runtime <<<"$INS")" == "$EXPECT_RUNTIME" ]] && ok "inspect: runtime $EXPECT_RUNTIME" || fail "inspect runtime" "$(jq -c '{runtime}' <<<"$INS")"
+if [[ "$EXPECT_RUNTIME" == "gvisor" ]]; then
+  # The label says what was asked for; the kernel says what the process got.
+  KV=$("$NK" --json exec "$N1" -- uname -r 2>/dev/null | jq -r .stdout || true)
+  [[ "$KV" == *gvisor* ]] && ok "kernel inside the container is gVisor ($KV)" || fail "container is not under gVisor" "uname -r: $KV"
+fi
 snapshot inspect <<<"$INS"
 curl -fsS -X POST "$API/containers/$N2/stop" | jq -e '.status == "stopped"' >/dev/null && ok "REST stop" || fail "REST stop" ""
 curl -fsS -X POST "$API/containers/$N2/start" | jq -e '.status == "started"' >/dev/null && ok "REST start" || fail "REST start" ""

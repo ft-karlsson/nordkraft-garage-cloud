@@ -3,6 +3,7 @@ name: E2E dev node
 # Installs a dev node on a clean Ubuntu runner with the installer, builds the
 # CLI, and runs scripts/smoke-dev.sh against it: deploy, published ports,
 # port allocation, logs, stop/start, rm --force, reset. No mocks.
+# Runs once per runtime: runc (the dev default) and gvisor.
 
 on:
   pull_request:
@@ -57,9 +58,13 @@ jobs:
           for f in tests/snapshots/nft-ruleset-*.nft; do sudo nft -c -f "$f"; done
 
   e2e:
-    name: Install dev node + smoke test
+    name: Install dev node + smoke test (${{ matrix.runtime }})
     runs-on: ubuntu-latest
     timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        runtime: [runc, gvisor]
     steps:
       - uses: actions/checkout@v4
       - name: Rust (pinned by rust-toolchain.toml)
@@ -89,7 +94,7 @@ jobs:
           cd container-api && cargo build --release
 
       - name: Install dev node
-        run: sudo bash scripts/install-node.sh --dev --binary "$PWD/container-api/target/release/container-api"
+        run: sudo bash scripts/install-node.sh --dev --runtime ${{ matrix.runtime }} --binary "$PWD/container-api/target/release/container-api"
 
       - name: Wait for API
         run: |
@@ -108,6 +113,7 @@ jobs:
           HOST: 127.0.0.1
           IMAGE: nginx:alpine
           EXPECT: nginx
+          EXPECT_RUNTIME: ${{ matrix.runtime }}
         run: bash scripts/smoke-dev.sh
 
       - name: Node logs on failure
