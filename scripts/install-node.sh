@@ -26,7 +26,13 @@ set -euo pipefail
 #   --binary <path>         use a locally built binary instead of downloading a release
 #   --build-from <repo>     build container-api from a checkout on this machine (installs rustup + gcc)
 #   --version <tag>         release tag to download (default: latest)
-#   --bind <addr>           API bind address for --dev (default 127.0.0.1; use 0.0.0.0 for LAN)
+#   --network macvlan|routed   (agent only) how containers are networked (default: macvlan).
+#                           macvlan: a LAN segment per user, for nodes on your own switch.
+#                           routed: a link and a /32 route per sandbox, for cloud servers
+#   --egress <ip>           (agent only) the installation's egress server: the only way out
+#                           for sandboxes, and this node's own resolver
+#   --bind <addr>           API bind address. --dev: default 127.0.0.1 (0.0.0.0 for LAN).
+#                           agent: default 0.0.0.0; give the private address on a cloud server
 #   --no-systemd            write configs but do not manage services (containers, CI)
 #   --reset                 (dev) wipe the dev database and all managed containers, then restart
 #
@@ -36,6 +42,8 @@ set -euo pipefail
 MODE="hybrid"
 DEV=false
 RUNTIME="runc"
+NETWORK="macvlan"
+EGRESS_IP=""
 FORCE=false
 CONTROLLER_IP=""
 LOCAL_BINARY=""
@@ -52,6 +60,8 @@ while [[ $# -gt 0 ]]; do
     --dev)         DEV=true; shift ;;
     --runtime)     RUNTIME="$2"; shift 2 ;;
     --kata)        RUNTIME="kata"; shift ;;
+    --network)     NETWORK="$2"; shift 2 ;;
+    --egress)      EGRESS_IP="$2"; shift 2 ;;
     --force)       FORCE=true; shift ;;
     --controller)  CONTROLLER_IP="$2"; shift 2 ;;
     --binary)      LOCAL_BINARY="$2"; shift 2 ;;
@@ -60,7 +70,7 @@ while [[ $# -gt 0 ]]; do
     --bind)        DEV_BIND="$2"; shift 2 ;;
     --no-systemd)  USE_SYSTEMD=false; shift ;;
     --reset)       RESET=true; shift ;;
-    -h|--help)     sed -n '4,29p' "$0"; exit 0 ;;
+    -h|--help)     sed -n '4,36p' "$0"; exit 0 ;;
     *) echo "Unknown option: $1"; exit 1 ;;
   esac
 done
@@ -69,6 +79,17 @@ case "$MODE" in hybrid|controller|agent) ;; *) echo "--mode must be hybrid, cont
 case "$RUNTIME" in kata|gvisor|runc) ;; *) echo "--runtime must be kata, gvisor or runc"; exit 1 ;; esac
 if $DEV; then MODE="hybrid"; fi
 if $DEV && [[ "$RUNTIME" == "kata" ]]; then echo "--dev cannot run Kata; use --runtime gvisor or runc"; exit 1; fi
+case "$NETWORK" in macvlan|routed) ;; *) echo "--network must be macvlan or routed"; exit 1 ;; esac
+if [[ "$NETWORK" == "routed" && ( "$MODE" != "agent" || $DEV == true ) ]]; then
+  echo "--network routed needs --mode agent: the controller and the worker are separate servers"; exit 1
+fi
+if [[ -n "$EGRESS_IP" && "$MODE" != "agent" ]]; then echo "--egress is for --mode agent"; exit 1; fi
+if [[ -n "$EGRESS_IP" && ! "$EGRESS_IP" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+  echo "--egress takes an IPv4 address"; exit 1
+fi
+if [[ -n "$DEV_BIND" && $DEV == false && "$MODE" != "agent" ]]; then
+  echo "--bind is for --dev and --mode agent (a controller listens on its VPN address)"; exit 1
+fi
 if [[ "$MODE" == "agent" && -z "$CONTROLLER_IP" ]]; then
   echo "--mode agent requires --controller <ip>"; exit 1
 fi
@@ -98,6 +119,10 @@ CNI_VERSION="1.6.2"
 KATA_VERSION="4.4.0"
 # gVisor releases are named by date. One archive holds runsc and its helpers.
 GVISOR_VERSION="${GVISOR_VERSION:-20261207}"
+
+# The interface a destination is reached through. `ip route get` prints "dev <name>"
+# as its second pair for an on-link address and as its third for one behind a gateway.
+route_dev() { ip -o route get "$1" | awk '{for (i = 1; i < NF; i++) if ($i == "dev") { print $(i + 1); exit }}'; }
 
 GREEN='\033[0;32m'; YELLOW='\033[1;33m'; RED='\033[0;31m'; BLUE='\033[0;34m'; NC='\033[0m'
 log()     { echo -e "${GREEN}[nordkraft]${NC} $1"; }
@@ -140,7 +165,7 @@ if $DEV; then NODE_ID="dev-node"; fi
 # reachable from the host by the VM's own address.
 IN_ORBSTACK=false
 if grep -qi orbstack /proc/version 2>/dev/null || [[ -d /opt/orbstack-guest ]]; then IN_ORBSTACK=true; fi
-if [[ -z "$DEV_BIND" ]]; then
+if $DEV && [[ -z "$DEV_BIND" ]]; then
   if $IN_ORBSTACK; then DEV_BIND="0.0.0.0"; else DEV_BIND="127.0.0.1"; fi
 fi
 log "Mode: ${MODE}$($DEV && echo ' (dev)')   Arch: ${ARCH}   Node: ${NODE_ID}$($IN_ORBSTACK && echo '   (OrbStack VM)')"
@@ -439,6 +464,23 @@ EOF
   fi
 fi
 
+# --- Forwarding and resolver --------------------------------------------------
+# A controller forwards between the VPN and the nodes; a routed worker forwards for
+# its sandboxes. Persist it: the node also switches it on at start, but only as a
+# safety net.
+if ! $DEV && { $IS_SERVER || [[ "$NETWORK" == "routed" ]]; }; then
+  echo "net.ipv4.ip_forward = 1" > /etc/sysctl.d/60-nordkraft-forward.conf
+  sysctl -q -w net.ipv4.ip_forward=1
+  log "IPv4 forwarding on (persisted in /etc/sysctl.d/60-nordkraft-forward.conf)"
+fi
+# With an egress server, the node's own lookups take the same path as its sandboxes'.
+if [[ -n "$EGRESS_IP" ]] && systemctl is-active --quiet systemd-resolved 2>/dev/null; then
+  mkdir -p /etc/systemd/resolved.conf.d
+  printf '[Resolve]\nDNS=%s\nDomains=~.\n' "$EGRESS_IP" > /etc/systemd/resolved.conf.d/nordkraft-egress.conf
+  svc restart systemd-resolved
+  log "Resolver: ${EGRESS_IP} (the egress server)"
+fi
+
 # =============================================================================
 section "Phase 5: Config + service"
 # =============================================================================
@@ -478,7 +520,7 @@ VPN_DENY_MODE=drop
 VPN_NETWORK=172.20.0.0/16
 CONTAINER_NETWORK=172.21.0.0/16
 NETWORK_MODE=macvlan
-MACVLAN_INTERFACE=$(ip -o route get 1.1.1.1 | awk '{print $5}')
+MACVLAN_INTERFACE=$(route_dev 1.1.1.1)
 CONTROLLER_IP=${VPN_SERVER_IP}
 ADMIN_API_KEY=$(openssl rand -hex 32)
 ADMIN_ALLOWED_IPS=127.0.0.1,${VPN_SERVER_IP}
@@ -501,7 +543,7 @@ EOF
 # Nordkraft AGENT (worker) — generated by install-node.sh
 NORDKRAFT_MODE=agent
 NODE_ID=${NODE_ID}
-BIND_ADDRESS=0.0.0.0
+BIND_ADDRESS=${DEV_BIND:-0.0.0.0}
 BIND_PORT=${API_PORT}
 NATS_ENABLED=true
 NATS_URL=nats://${CONTROLLER_IP}:4222
@@ -509,9 +551,13 @@ CONTROLLER_IP=${CONTROLLER_IP}
 CONTROLLER_INTERNAL_IP=${CONTROLLER_IP}
 VPN_NETWORK=172.20.0.0/16
 CONTAINER_NETWORK=172.21.0.0/16
-NETWORK_MODE=macvlan
-MACVLAN_INTERFACE=$(ip -o route get "$CONTROLLER_IP" | awk '{print $5}')
-AGENT_INTERFACE=$(ip -o route get "$CONTROLLER_IP" | awk '{print $5}')
+# How containers are networked: macvlan (a LAN segment per user) or routed (a link and
+# a /32 route per sandbox, with this node as the router and firewall).
+NETWORK_MODE=${NETWORK}
+$([[ "$NETWORK" == "macvlan" ]] && echo "MACVLAN_INTERFACE=$(route_dev "$CONTROLLER_IP")" || echo "# MACVLAN_INTERFACE is not used in routed mode")
+AGENT_INTERFACE=$(route_dev "$CONTROLLER_IP")
+$([[ -n "$EGRESS_IP" ]] && echo "# The egress server: the only way out for sandboxes, and their resolver.
+EGRESS_ADDRESS=${EGRESS_IP}" || echo "# EGRESS_ADDRESS=<ip>   set to send sandboxes out through an egress server only")
 ADMIN_API_KEY=unused-on-agent
 # What isolates containers on this node: kata | gvisor | runc. The node refuses to
 # start if it cannot provide it; there is no fallback.

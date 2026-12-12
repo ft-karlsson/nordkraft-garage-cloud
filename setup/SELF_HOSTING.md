@@ -160,6 +160,8 @@ configs with `BIND_ADDRESS=127.0.0.1` (or another port) need
 --dev                   dev preset (implies hybrid)
 --controller <ip>       agent only
 --runtime kata|gvisor|runc   what isolates containers (default runc); --kata = --runtime kata
+--network macvlan|routed   (agent) macvlan on your own LAN, routed on cloud servers (default macvlan)
+--egress <ip>           (agent) egress server: sandboxes' only way out, and the node's resolver
 --binary <path>         use a local build instead of a GitHub release
 --build-from <repo>     build container-api from a checkout (installs rustup + gcc)
 --version <tag>         pin a release
