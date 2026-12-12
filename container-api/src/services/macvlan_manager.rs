@@ -563,7 +563,14 @@ impl MacvlanManager {
 
     // ============= IP RETRIEVAL =============
 
-    /// Get container's IPv4 address
+    /// Get container's IPv4 address.
+    ///
+    /// `nerdctl inspect` reads addresses from inside the container's network
+    /// namespace. gVisor moves the address into its own network stack and
+    /// leaves the interface there bare, so inspect reports none for a
+    /// container that is running and reachable. Two fallbacks, in order: the
+    /// result CNI recorded when it set the network up, and `ip addr` run
+    /// inside the container.
     pub async fn get_container_ipv4(
         &self,
         container_name: &str,
@@ -579,33 +586,36 @@ impl MacvlanManager {
         }
 
         let stdout = String::from_utf8_lossy(&output.stdout);
+        let parsed = serde_json::from_str::<serde_json::Value>(&stdout).ok();
+        let container = parsed
+            .as_ref()
+            .and_then(|p| p.as_array())
+            .and_then(|arr| arr.first());
 
-        if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(&stdout) {
-            if let Some(container) = parsed.as_array().and_then(|arr| arr.first()) {
-                // Try NetworkSettings.IPAddress first
-                if let Some(ip) = container
-                    .get("NetworkSettings")
-                    .and_then(|ns| ns.get("IPAddress"))
-                    .and_then(|v| v.as_str())
-                {
-                    if !ip.is_empty() {
-                        return Ok(Some(ip.to_string()));
-                    }
-                }
+        if let Some(ip) = container.and_then(ipv4_from_inspect) {
+            return Ok(Some(ip));
+        }
 
-                // Try Networks map
-                if let Some(networks) = container
-                    .get("NetworkSettings")
-                    .and_then(|ns| ns.get("Networks"))
-                    .and_then(|n| n.as_object())
-                {
-                    for (_name, network) in networks {
-                        if let Some(ip) = network.get("IPAddress").and_then(|v| v.as_str()) {
-                            if !ip.is_empty() {
-                                return Ok(Some(ip.to_string()));
-                            }
-                        }
-                    }
+        if let Some(id) = container
+            .and_then(|c| c.get("Id"))
+            .and_then(|v| v.as_str())
+            .filter(|id| !id.is_empty())
+        {
+            if let Some(ip) = ipv4_from_cni_results(CNI_RESULTS_DIR, id) {
+                debug!("{container_name}: address {ip} from the CNI result (inspect had none)");
+                return Ok(Some(ip));
+            }
+        }
+
+        let inside = Command::new(self.runtime())
+            .args(["exec", container_name, "ip", "-4", "-o", "addr", "show"])
+            .output()
+            .await;
+        if let Ok(out) = inside {
+            if out.status.success() {
+                if let Some(ip) = ipv4_from_ip_addr(&String::from_utf8_lossy(&out.stdout)) {
+                    debug!("{container_name}: address {ip} from inside the container");
+                    return Ok(Some(ip));
                 }
             }
         }
@@ -889,5 +899,138 @@ mod tests {
         let config = MacvlanConfig::default();
         assert_eq!(config.controller_ip, "10.0.0.200");
         assert_eq!(config.vpn_network, "172.20.0.0/16");
+    }
+}
+
+/// Where libcni keeps the result of every network attachment it made, one
+/// JSON file per (network, container, interface).
+const CNI_RESULTS_DIR: &str = "/var/lib/cni/results";
+
+/// The IPv4 address `nerdctl inspect` reports for a container, if any.
+fn ipv4_from_inspect(container: &serde_json::Value) -> Option<String> {
+    let settings = container.get("NetworkSettings")?;
+    if let Some(ip) = settings.get("IPAddress").and_then(|v| v.as_str()) {
+        if !ip.is_empty() {
+            return Some(ip.to_string());
+        }
+    }
+    settings
+        .get("Networks")
+        .and_then(|n| n.as_object())?
+        .values()
+        .filter_map(|network| network.get("IPAddress").and_then(|v| v.as_str()))
+        .find(|ip| !ip.is_empty())
+        .map(str::to_string)
+}
+
+/// The first IPv4 address in a libcni result file (`result.ips[].address`,
+/// with or without a prefix length).
+fn ipv4_from_cni_result(json: &str) -> Option<String> {
+    let parsed: serde_json::Value = serde_json::from_str(json).ok()?;
+    parsed
+        .get("result")?
+        .get("ips")?
+        .as_array()?
+        .iter()
+        .filter_map(|ip| ip.get("address").and_then(|v| v.as_str()))
+        .map(|addr| addr.split('/').next().unwrap_or(addr))
+        .find(|addr| addr.parse::<std::net::Ipv4Addr>().is_ok())
+        .map(str::to_string)
+}
+
+/// Look a container up in libcni's result directory. The file name carries
+/// the container id (nerdctl prefixes it with the containerd namespace).
+fn ipv4_from_cni_results(dir: &str, container_id: &str) -> Option<String> {
+    std::fs::read_dir(dir)
+        .ok()?
+        .flatten()
+        .filter(|entry| entry.file_name().to_string_lossy().contains(container_id))
+        .filter_map(|entry| std::fs::read_to_string(entry.path()).ok())
+        .find_map(|json| ipv4_from_cni_result(&json))
+}
+
+/// The first non-loopback IPv4 address in `ip -4 -o addr show` output.
+fn ipv4_from_ip_addr(output: &str) -> Option<String> {
+    output
+        .lines()
+        .filter_map(|line| {
+            let mut words = line.split_whitespace().skip_while(|w| *w != "inet");
+            words.nth(1)
+        })
+        .map(|addr| addr.split('/').next().unwrap_or(addr))
+        .find(|addr| {
+            addr.parse::<std::net::Ipv4Addr>()
+                .is_ok_and(|ip| !ip.is_loopback())
+        })
+        .map(str::to_string)
+}
+
+#[cfg(test)]
+mod ipv4_lookup_tests {
+    use super::*;
+
+    #[test]
+    fn inspect_address_is_used_when_present() {
+        let c = serde_json::json!({"NetworkSettings": {"IPAddress": "10.4.0.7"}});
+        assert_eq!(ipv4_from_inspect(&c).as_deref(), Some("10.4.0.7"));
+        let c = serde_json::json!({"NetworkSettings": {"IPAddress": "",
+            "Networks": {"bridge": {"IPAddress": "10.4.0.8"}}}});
+        assert_eq!(ipv4_from_inspect(&c).as_deref(), Some("10.4.0.8"));
+    }
+
+    /// What gVisor leaves behind: a running container whose inspect has no
+    /// address anywhere.
+    #[test]
+    fn inspect_without_an_address_gives_none() {
+        let c = serde_json::json!({"NetworkSettings": {"IPAddress": "",
+            "Networks": {"unknown-eth0": {"IPAddress": ""}}}});
+        assert_eq!(ipv4_from_inspect(&c), None);
+        assert_eq!(ipv4_from_inspect(&serde_json::json!({})), None);
+    }
+
+    #[test]
+    fn cni_result_gives_the_ipv4_address() {
+        let json = r#"{"kind":"cniCacheV1","containerId":"default-abc","ifName":"eth0",
+            "networkName":"bridge","result":{"cniVersion":"1.0.0",
+            "ips":[{"address":"fd00::5/64"},{"interface":2,"address":"10.4.0.5/24","gateway":"10.4.0.1"}]}}"#;
+        assert_eq!(ipv4_from_cni_result(json).as_deref(), Some("10.4.0.5"));
+        assert_eq!(ipv4_from_cni_result(r#"{"result":{"ips":[]}}"#), None);
+        assert_eq!(ipv4_from_cni_result("not json"), None);
+    }
+
+    #[test]
+    fn cni_results_are_found_by_container_id() {
+        let dir = std::env::temp_dir().join(format!("nk-cni-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("bridge-default-aaa111-eth0"),
+            r#"{"result":{"ips":[{"address":"10.4.0.5/24"}]}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("bridge-default-bbb222-eth0"),
+            r#"{"result":{"ips":[{"address":"10.4.0.6/24"}]}}"#,
+        )
+        .unwrap();
+        let d = dir.to_str().unwrap();
+        assert_eq!(
+            ipv4_from_cni_results(d, "bbb222").as_deref(),
+            Some("10.4.0.6")
+        );
+        assert_eq!(ipv4_from_cni_results(d, "ccc333"), None);
+        assert_eq!(ipv4_from_cni_results("/no/such/dir", "aaa111"), None);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn ip_addr_output_skips_loopback() {
+        let out = "1: lo    inet 127.0.0.1/8 scope host lo\n\
+                   2: eth0    inet 172.21.2.11/24 scope global dynamic eth0\n";
+        assert_eq!(ipv4_from_ip_addr(out).as_deref(), Some("172.21.2.11"));
+        assert_eq!(
+            ipv4_from_ip_addr("1: lo    inet 127.0.0.1/8 scope host lo\n"),
+            None
+        );
+        assert_eq!(ipv4_from_ip_addr(""), None);
     }
 }
