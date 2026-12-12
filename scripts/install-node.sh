@@ -8,14 +8,17 @@ set -euo pipefail
 #   hybrid      controller + agent on the same machine (default, the single-box setup)
 #   controller  API, scheduler, database — no workloads
 #   agent       workloads only, joins a controller over NATS
+#   egress      the installation's one way out (nordkraft-egressd): no containers, no API.
+#               Sandboxes resolve through it and leave through it, and every connection is logged
 #
 #   sudo bash install-node.sh                         hybrid node
 #   sudo bash install-node.sh --mode agent --controller 10.0.0.200
+#   sudo bash install-node.sh --mode egress --listen 10.0.2.40 --sources 172.21.0.0/16,10.0.2.30
 #   sudo bash install-node.sh --dev                   local dev: hybrid, no WireGuard, no NATS,
 #                                                     bridge networking, API on 127.0.0.1:8001
 #
 # Options
-#   --mode hybrid|controller|agent   (default: hybrid)
+#   --mode hybrid|controller|agent|egress   (default: hybrid)
 #   --dev                   dev preset (implies --mode hybrid, skips WireGuard/NATS, runtime runc)
 #   --controller <ip>       (agent only) controller's internal IP
 #   --runtime kata|gvisor|runc   what isolates containers on this node (default: runc).
@@ -33,6 +36,13 @@ set -euo pipefail
 #                           for sandboxes, and this node's own resolver
 #   --bind <addr>           API bind address. --dev: default 127.0.0.1 (0.0.0.0 for LAN).
 #                           agent: default 0.0.0.0; give the private address on a cloud server
+#   --listen <ip>           (egress) this server's address on the private network
+#   --sources <cidr,...>    (egress) who may use the way out: the sandbox range and the
+#                           workers' own addresses
+#   --public-iface <name>   (egress) interface outgoing connections leave through
+#                           (default: the one the default route uses)
+#   --sandbox-route-via <ip>   (egress) the worker that hosts the sandboxes; answers to
+#                           172.21.0.0/16 go back through it
 #   --no-systemd            write configs but do not manage services (containers, CI)
 #   --reset                 (dev) wipe the dev database and all managed containers, then restart
 #
@@ -44,6 +54,10 @@ DEV=false
 RUNTIME="runc"
 NETWORK="macvlan"
 EGRESS_IP=""
+EGRESS_LISTEN=""
+EGRESS_SOURCES=""
+EGRESS_PUBLIC_IFACE=""
+SANDBOX_ROUTE_VIA=""
 FORCE=false
 CONTROLLER_IP=""
 LOCAL_BINARY=""
@@ -62,6 +76,10 @@ while [[ $# -gt 0 ]]; do
     --kata)        RUNTIME="kata"; shift ;;
     --network)     NETWORK="$2"; shift 2 ;;
     --egress)      EGRESS_IP="$2"; shift 2 ;;
+    --listen)      EGRESS_LISTEN="$2"; shift 2 ;;
+    --sources)     EGRESS_SOURCES="$2"; shift 2 ;;
+    --public-iface) EGRESS_PUBLIC_IFACE="$2"; shift 2 ;;
+    --sandbox-route-via) SANDBOX_ROUTE_VIA="$2"; shift 2 ;;
     --force)       FORCE=true; shift ;;
     --controller)  CONTROLLER_IP="$2"; shift 2 ;;
     --binary)      LOCAL_BINARY="$2"; shift 2 ;;
@@ -70,12 +88,18 @@ while [[ $# -gt 0 ]]; do
     --bind)        DEV_BIND="$2"; shift 2 ;;
     --no-systemd)  USE_SYSTEMD=false; shift ;;
     --reset)       RESET=true; shift ;;
-    -h|--help)     sed -n '4,36p' "$0"; exit 0 ;;
+    -h|--help)     sed -n '4,49p' "$0"; exit 0 ;;
     *) echo "Unknown option: $1"; exit 1 ;;
   esac
 done
 
-case "$MODE" in hybrid|controller|agent) ;; *) echo "--mode must be hybrid, controller or agent"; exit 1 ;; esac
+case "$MODE" in hybrid|controller|agent|egress) ;; *) echo "--mode must be hybrid, controller, agent or egress"; exit 1 ;; esac
+if [[ "$MODE" == "egress" ]]; then
+  if $DEV; then echo "--mode egress has no --dev"; exit 1; fi
+  [[ -n "$EGRESS_LISTEN" && -n "$EGRESS_SOURCES" ]] || { echo "--mode egress requires --listen <ip> and --sources <cidr,...>"; exit 1; }
+elif [[ -n "$EGRESS_LISTEN$EGRESS_SOURCES$EGRESS_PUBLIC_IFACE$SANDBOX_ROUTE_VIA" ]]; then
+  echo "--listen, --sources, --public-iface and --sandbox-route-via are for --mode egress"; exit 1
+fi
 case "$RUNTIME" in kata|gvisor|runc) ;; *) echo "--runtime must be kata, gvisor or runc"; exit 1 ;; esac
 if $DEV; then MODE="hybrid"; fi
 if $DEV && [[ "$RUNTIME" == "kata" ]]; then echo "--dev cannot run Kata; use --runtime gvisor or runc"; exit 1; fi
@@ -94,7 +118,7 @@ if [[ "$MODE" == "agent" && -z "$CONTROLLER_IP" ]]; then
   echo "--mode agent requires --controller <ip>"; exit 1
 fi
 # "server" below = anything that runs the controller (hybrid or controller)
-IS_SERVER=$([[ "$MODE" != "agent" ]] && echo true || echo false)
+IS_SERVER=$([[ "$MODE" == "hybrid" || "$MODE" == "controller" ]] && echo true || echo false)
 
 NORDKRAFT_DIR="/etc/nordkraft"
 NORDKRAFT_DATA="/var/lib/nordkraft"
@@ -178,6 +202,124 @@ if $RESET; then
   ( set -a; . "${NORDKRAFT_DIR}/config.env"; set +a; /usr/local/bin/nordkraft-node --dev --reset )
   if $USE_SYSTEMD; then systemctl start nordkraft-node; sleep 2; fi
   log "Dev node reset — empty database, no containers"
+  exit 0
+fi
+
+# =============================================================================
+# The egress server is not a node: no containerd, no database, no API. It gets
+# its own short path and the script ends there.
+# =============================================================================
+if [[ "$MODE" == "egress" ]]; then
+  section "Egress: packages"
+  export DEBIAN_FRONTEND=noninteractive
+  apt-get update -qq
+  apt-get install -y -qq curl jq nftables chrony file >/dev/null
+
+  section "Egress: nordkraft-egressd"
+  if [[ -n "$BUILD_FROM" ]]; then
+    [[ -f "$BUILD_FROM/nordkraft-egressd/Cargo.toml" ]] || error "--build-from: $BUILD_FROM/nordkraft-egressd/Cargo.toml not found"
+    apt-get install -y -qq build-essential >/dev/null
+    BUILD_USER="${SUDO_USER:-root}"
+    BUILD_HOME=$(getent passwd "$BUILD_USER" | cut -d: -f6)
+    if [[ ! -x "$BUILD_HOME/.cargo/bin/cargo" ]]; then
+      log "Installing rustup for $BUILD_USER..."
+      sudo -u "$BUILD_USER" -H bash -c 'curl -fsSL https://sh.rustup.rs | sh -s -- -y -q --profile minimal' >/dev/null
+    fi
+    TARGET_DIR="/var/tmp/nordkraft-egressd-build"
+    mkdir -p "$TARGET_DIR" && chown "$BUILD_USER" "$TARGET_DIR"
+    sudo -u "$BUILD_USER" -H bash -c "cd '$BUILD_FROM/nordkraft-egressd' && CARGO_TARGET_DIR='$TARGET_DIR' '$BUILD_HOME/.cargo/bin/cargo' build --release 2>&1 | tail -3"
+    LOCAL_BINARY="$TARGET_DIR/release/nordkraft-egressd"
+    [[ -x "$LOCAL_BINARY" ]] || error "build failed — see output above"
+  fi
+  if [[ -n "$LOCAL_BINARY" ]]; then
+    file "$LOCAL_BINARY" | grep -q "ELF.*${ARCH/x86_64/x86-64}" \
+      || error "--binary $LOCAL_BINARY is not a Linux $ARCH executable"
+    install -m 755 "$LOCAL_BINARY" /usr/local/bin/nordkraft-egressd
+  else
+    if [[ "$NORDKRAFT_VERSION" == "latest" ]]; then
+      NORDKRAFT_VERSION=$(curl -fsSL "https://api.github.com/repos/${GITHUB_REPO}/releases/latest" | jq -r '.tag_name')
+    fi
+    EGRESSD_URL="https://github.com/${GITHUB_REPO}/releases/download/${NORDKRAFT_VERSION}/nordkraft-egressd-linux-${BINARY_ARCH}"
+    log "Downloading nordkraft-egressd ${NORDKRAFT_VERSION}..."
+    curl -fsSL "$EGRESSD_URL" -o /tmp/egressd-new
+    curl -fsSL "${EGRESSD_URL}.sha256" -o /tmp/egressd-new.sha256
+    [[ "$(awk '{print $1}' /tmp/egressd-new.sha256)" == "$(sha256sum /tmp/egressd-new | awk '{print $1}')" ]] || error "Checksum mismatch"
+    install -m 755 /tmp/egressd-new /usr/local/bin/nordkraft-egressd
+    rm -f /tmp/egressd-new /tmp/egressd-new.sha256
+  fi
+  log "Installed $(/usr/local/bin/nordkraft-egressd --version)"
+
+  section "Egress: configuration"
+  [[ -n "$EGRESS_PUBLIC_IFACE" ]] || EGRESS_PUBLIC_IFACE=$(route_dev 1.1.1.1)
+  ip -4 -o addr show | awk '{print $4}' | cut -d/ -f1 | grep -qx "$EGRESS_LISTEN" \
+    || error "--listen $EGRESS_LISTEN is not an address of this server"
+  mkdir -p "$NORDKRAFT_DIR" && chmod 750 "$NORDKRAFT_DIR"
+  cat > "${NORDKRAFT_DIR}/egress.env" <<ENVFILE
+# Nordkraft EGRESS — generated by install-node.sh --mode egress
+# This server's address on the private network: DNS is answered here, with this address.
+EGRESS_LISTEN=${EGRESS_LISTEN}
+# Who may use the way out: the sandbox range and the workers' own addresses.
+EGRESS_SOURCES=${EGRESS_SOURCES}
+# Outgoing connections leave through this interface only.
+EGRESS_PUBLIC_IFACE=${EGRESS_PUBLIC_IFACE}
+ENVFILE
+  # The rule that sends every TCP port a sandbox dials here to the one listener,
+  # rendered by the daemon from the same file so the two cannot disagree.
+  ( set -a; . "${NORDKRAFT_DIR}/egress.env"; set +a; /usr/local/bin/nordkraft-egressd --print-nft ) > "${NORDKRAFT_DIR}/egress.nft"
+  nft -c -f "${NORDKRAFT_DIR}/egress.nft" || error "generated nft rules do not load"
+
+  # A proxy, never a router: nothing is forwarded through this server.
+  echo "net.ipv4.ip_forward = 0" > /etc/sysctl.d/60-nordkraft-forward.conf
+  sysctl -q -w net.ipv4.ip_forward=0
+
+  # A worker with no path out has no other source of time.
+  mkdir -p /etc/chrony/conf.d
+  { echo "# Nordkraft: serve time to the installation's private network"
+    for src in ${EGRESS_SOURCES//,/ }; do echo "allow ${src}"; done
+  } > /etc/chrony/conf.d/nordkraft.conf
+  svc restart chrony
+
+  ROUTE_PRE=""
+  if [[ -n "$SANDBOX_ROUTE_VIA" ]]; then
+    # Answers to sandboxes go back through the worker that hosts them. One worker,
+    # one static route; the controller publishes the real table from phase 1 on.
+    ROUTE_PRE="ExecStartPre=+/usr/sbin/ip route replace 172.21.0.0/16 via ${SANDBOX_ROUTE_VIA}"
+  fi
+  cat > /etc/systemd/system/nordkraft-egressd.service <<UNITFILE
+[Unit]
+Description=Nordkraft egress (the installation's one way out)
+After=network-online.target nftables.service
+Wants=network-online.target
+
+[Service]
+EnvironmentFile=${NORDKRAFT_DIR}/egress.env
+ExecStartPre=+/usr/sbin/nft -f ${NORDKRAFT_DIR}/egress.nft
+${ROUTE_PRE}
+ExecStart=/usr/local/bin/nordkraft-egressd
+Restart=always
+RestartSec=2
+# Port 53 and binding to the public interface, and nothing else.
+DynamicUser=yes
+AmbientCapabilities=CAP_NET_BIND_SERVICE CAP_NET_RAW
+CapabilityBoundingSet=CAP_NET_BIND_SERVICE CAP_NET_RAW
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+LimitNOFILE=65536
+
+[Install]
+WantedBy=multi-user.target
+UNITFILE
+  svc daemon-reload
+  svc enable-now nordkraft-egressd
+  if $USE_SYSTEMD; then systemctl restart nordkraft-egressd; fi
+
+  section "Done"
+  log "Egress on ${EGRESS_LISTEN}: DNS :53, every TCP port to the proxy, out via ${EGRESS_PUBLIC_IFACE}"
+  log "Sources: ${EGRESS_SOURCES}"
+  log "Audit log: journalctl -u nordkraft-egressd -o cat -f"
+  log "Workers use it with: install-node.sh --mode agent --network routed --egress ${EGRESS_LISTEN}"
   exit 0
 fi
 

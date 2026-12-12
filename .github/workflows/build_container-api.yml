@@ -49,11 +49,30 @@ jobs:
         cd ..
         tar -czf nordkraft-${{ matrix.platform }}.tar.gz -C ${{ matrix.platform }} nordkraft nordkraft.sha256
 
+    # The egress server's binary (install-node.sh --mode egress downloads it).
+    - name: Build nordkraft-egressd
+      env:
+        CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER: x86_64-linux-gnu-gcc
+        CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: aarch64-linux-gnu-gcc
+      run: |
+        cd nordkraft-egressd
+        cargo build --release --target ${{ matrix.target }}
+        mkdir -p ../dist/egressd
+        cp target/${{ matrix.target }}/release/nordkraft-egressd ../dist/egressd/nordkraft-egressd-${{ matrix.platform }}
+        cd ../dist/egressd
+        sha256sum nordkraft-egressd-${{ matrix.platform }} > nordkraft-egressd-${{ matrix.platform }}.sha256
+
     - name: Upload artifact
       uses: actions/upload-artifact@v4
       with:
         name: nordkraft-${{ matrix.platform }}
         path: dist/nordkraft-${{ matrix.platform }}.tar.gz
+
+    - name: Upload nordkraft-egressd
+      uses: actions/upload-artifact@v4
+      with:
+        name: nordkraft-egressd-${{ matrix.platform }}
+        path: dist/egressd/nordkraft-egressd-${{ matrix.platform }}*
 
   release:
     needs: build
@@ -70,6 +89,7 @@ jobs:
       run: |
         # download-artifact@v4 puts each artifact in its own subdir — flatten first
         find dist/ -name "*.tar.gz" -exec mv {} dist/ \;
+        find dist/ -mindepth 2 -type f -name "nordkraft-egressd-linux-*" -exec mv {} dist/ \;
 
         # Extract raw binaries from tarballs so install.sh can curl them directly
         for f in dist/nordkraft-linux-*.tar.gz; do
@@ -132,6 +152,10 @@ jobs:
           dist/nordkraft-linux-x86_64.sha256
           dist/nordkraft-linux-aarch64
           dist/nordkraft-linux-aarch64.sha256
+          dist/nordkraft-egressd-linux-x86_64
+          dist/nordkraft-egressd-linux-x86_64.sha256
+          dist/nordkraft-egressd-linux-aarch64
+          dist/nordkraft-egressd-linux-aarch64.sha256
           dist/schema.sql
         draft: false
         prerelease: false
