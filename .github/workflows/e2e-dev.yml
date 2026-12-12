@@ -103,6 +103,42 @@ jobs:
             sleep 1
           done
 
+      # TEMPORARY, to be removed: find out how a process started with exec can
+      # be killed under gVisor, and what `rm -f` of a running container returns.
+      - name: gVisor probe (exec kill, rm -f)
+        if: matrix.runtime == 'gvisor'
+        continue-on-error: true
+        run: |
+          set +e
+          R="sudo /usr/local/bin/runsc --root /run/containerd/runc/default"
+          sudo nerdctl run -d --name probe --runtime /usr/local/bin/runsc nginx:alpine
+          ID=$(sudo nerdctl inspect --format '{{.Id}}' probe)
+          sudo nerdctl exec -d probe sleep 300
+          sudo nerdctl exec -d probe sleep 301
+          sleep 2
+          echo "── runsc list";            $R list
+          echo "── runsc ps (table)";      $R ps "$ID"
+          echo "── runsc ps -format json"; $R ps -format json "$ID"
+          echo "── host processes";        ps -eo pid,ppid,args | grep -E 'runsc|sleep 30' | grep -v grep | cut -c1-220
+          echo "── state dir";             sudo ls /run/containerd/io.containerd.runtime.v2.task/default/"$ID"/ 2>&1 | head -30
+          P300=$($R ps "$ID" | awk '/sleep 300/ {print $2}' | head -1)
+          echo "── runsc kill --pid $P300 (sleep 300, pid as seen inside)"
+          $R kill --pid "$P300" "$ID" KILL; echo "exit=$?"
+          sleep 1; $R ps "$ID"
+          echo "── SIGTERM to the host-side exec process of sleep 301"
+          for f in $(sudo ls /run/containerd/io.containerd.runtime.v2.task/default/"$ID"/ | grep -E '\.pid$' | grep -v '^init'); do
+            HP=$(sudo cat /run/containerd/io.containerd.runtime.v2.task/default/"$ID"/"$f"); echo "$f -> host pid $HP: $(ps -o args= -p "$HP" | cut -c1-160)"
+            sudo kill -TERM "$HP"; echo "kill -TERM exit=$?"
+          done
+          sleep 1; $R ps "$ID"
+          echo "── nerdctl rm -f on the running container"
+          sudo nerdctl rm -f probe; echo "exit=$?"
+          sudo nerdctl ps -a --format '{{.Names}}  {{.Status}}'
+          echo "── second rm -f"
+          sudo nerdctl rm -f probe; echo "exit=$?"
+          sudo nerdctl ps -a --format '{{.Names}}  {{.Status}}'
+          true
+
       - name: WebSocket client for the PTY check
         run: pip3 install --quiet --break-system-packages websockets
 
