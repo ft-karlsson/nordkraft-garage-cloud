@@ -59,6 +59,8 @@ pub fn collect() -> NodeMetrics {
         uplink_rx_bytes: None,
         uplink_tx_bytes: None,
         agent_version: None,
+        runtime: None,
+        network_mode: None,
         containerd_ok: None,
         containers: None,
     }
@@ -265,5 +267,23 @@ mod tests {
         };
         let why = why_not_fit(Some(&c), 9_000, &need, &POLICY).unwrap();
         assert_eq!(why.matches("; ").count(), 2, "{why}");
+    }
+}
+
+#[cfg(test)]
+mod heartbeat_compat_tests {
+    use super::*;
+
+    /// A controller must keep reading heartbeats from agents that predate the
+    /// runtime and network-mode fields, and an old controller must ignore them.
+    #[test]
+    fn heartbeats_without_runtime_still_parse() {
+        let mut json = serde_json::to_value(collect()).unwrap();
+        let obj = json.as_object_mut().unwrap();
+        assert!(obj.remove("runtime").is_some());
+        assert!(obj.remove("network_mode").is_some());
+        let old: NodeMetrics = serde_json::from_value(json).unwrap();
+        assert_eq!(old.runtime, None);
+        assert_eq!(old.network_mode, None);
     }
 }

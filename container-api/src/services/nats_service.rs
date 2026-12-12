@@ -285,6 +285,12 @@ pub struct NodeMetrics {
     pub uplink_tx_bytes: Option<u64>,
     #[serde(default)]
     pub agent_version: Option<String>,
+    /// What isolates containers on the node (kata, gvisor, runc) and how
+    /// they are networked. None from agents older than this field.
+    #[serde(default)]
+    pub runtime: Option<String>,
+    #[serde(default)]
+    pub network_mode: Option<String>,
     /// The last containerd scan succeeded recently.
     #[serde(default)]
     pub containerd_ok: Option<bool>,

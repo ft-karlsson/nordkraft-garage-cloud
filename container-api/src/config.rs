@@ -208,6 +208,13 @@ pub enum NetworkMode {
 }
 
 impl NetworkMode {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            NetworkMode::Macvlan => "macvlan",
+            NetworkMode::Bridge => "bridge",
+        }
+    }
+
     pub fn is_bridge(&self) -> bool {
         matches!(self, NetworkMode::Bridge)
     }

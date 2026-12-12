@@ -26,6 +26,13 @@ use tracing::{debug, error, info, warn};
 // ORCHESTRATOR SERVICE - Core struct
 // =============================================================================
 
+/// What isolates containers on a node and how they are networked.
+#[derive(Debug, Clone, serde::Serialize, PartialEq, Eq)]
+pub struct NodeIsolation {
+    pub runtime: String,
+    pub network_mode: Option<String>,
+}
+
 #[derive(Clone)]
 pub struct OrchestratorService {
     pub mode: OperationMode,
@@ -33,6 +40,8 @@ pub struct OrchestratorService {
     pub nodes: Arc<RwLock<HashMap<String, NodeInfo>>>,
     /// Latest disk report per node, from heartbeats (controller only).
     pub capacity: Arc<RwLock<HashMap<String, crate::services::node_capacity::NodeCapacity>>>,
+    /// Runtime and network mode per node, from heartbeats (controller only).
+    pub isolation: Arc<RwLock<HashMap<String, NodeIsolation>>>,
     pub nats_service: Option<Arc<NatsService>>,
     container_manager: Arc<ContainerManager>,
     config: AppConfig,
@@ -49,6 +58,7 @@ impl OrchestratorService {
             node_id: config.node_id.clone(),
             nodes: Arc::new(RwLock::new(HashMap::new())),
             capacity: Arc::new(RwLock::new(HashMap::new())),
+            isolation: Arc::new(RwLock::new(HashMap::new())),
             nats_service,
             container_manager,
             config: config.clone(),
@@ -102,10 +112,36 @@ impl OrchestratorService {
         if let Some(m) = metrics {
             let cap = crate::services::node_capacity::NodeCapacity::from_metrics(&m, timestamp);
             self.capacity.write().await.insert(node_id.to_string(), cap);
+            if let Some(runtime) = &m.runtime {
+                self.isolation.write().await.insert(
+                    node_id.to_string(),
+                    NodeIsolation {
+                        runtime: runtime.clone(),
+                        network_mode: m.network_mode.clone(),
+                    },
+                );
+            }
             // Monitoring: node row and container state diff (controller only;
             // a no-op where no ingest is installed).
             crate::services::monitoring::ingest::on_heartbeat(node_id, timestamp, &m);
         }
+    }
+
+    /// Runtime and network mode of every node that runs containers. A hybrid
+    /// node answers for itself; agents are known from their heartbeats, so a
+    /// node that has not reported since this controller started is absent.
+    pub async fn isolations(&self) -> HashMap<String, NodeIsolation> {
+        let mut all = self.isolation.read().await.clone();
+        if matches!(self.mode, OperationMode::Hybrid) {
+            all.insert(
+                self.node_id.clone(),
+                NodeIsolation {
+                    runtime: self.config.runtime.as_str().to_string(),
+                    network_mode: Some(self.config.network_mode.as_str().to_string()),
+                },
+            );
+        }
+        all
     }
 
     /// The latest disk report of a node, if it has sent one since this

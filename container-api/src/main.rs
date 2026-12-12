@@ -55,6 +55,12 @@ pub struct AppState {
 impl AppState {
     pub fn new(config: AppConfig, peer_cache: PeerCache) -> Self {
         let container_manager = Arc::new(ContainerManager::new(&config));
+        if config.mode.is_agent() {
+            services::monitoring::set_isolation(
+                config.runtime.as_str(),
+                config.network_mode.as_str(),
+            );
+        }
         let route_manager = Arc::new(StaticRouteManager::new());
         let exec = Arc::new(stream::containerd_exec::ContainerdExec::new(
             &config.containerd_socket,

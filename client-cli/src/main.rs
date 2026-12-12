@@ -2867,11 +2867,17 @@ async fn handle_nodes(json_output: bool) -> Result<(), Box<dyn std::error::Error
             } else {
                 "●".red()
             };
+            let isolation = match (&node.runtime, &node.network_mode) {
+                (Some(r), Some(n)) => format!(" · {r} · {n}"),
+                (Some(r), None) => format!(" · {r}"),
+                _ => String::new(),
+            };
             println!(
-                "   {} {} ({})",
+                "   {} {} ({}){}",
                 status_colored,
                 node.id.white().bold(),
-                node.status
+                node.status,
+                isolation.dimmed()
             );
         }
     }
@@ -2925,6 +2931,16 @@ async fn handle_status(json_output: bool) -> Result<(), Box<dyn std::error::Erro
                 result.network_mode.as_deref().unwrap_or("macvlan"),
                 result.auth.as_deref().unwrap_or("wireguard peer")
             );
+        }
+        match &result.runtime {
+            Some(r) => println!("  {} {}", "Runtime:".dimmed(), r),
+            // A controller runs no containers: the runtime is per worker.
+            None if result.mode.as_deref() == Some("controller") => println!(
+                "  {} per node, see {}",
+                "Runtime:".dimmed(),
+                "nordkraft nodes".cyan()
+            ),
+            None => {}
         }
     }
 

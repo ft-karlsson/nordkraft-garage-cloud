@@ -39,6 +39,7 @@ pub async fn list_nodes(
         .map(|n| (n.id.clone(), n))
         .collect();
     let capacity = orchestrator.capacities().await;
+    let isolation = orchestrator.isolations().await;
     let (cpu_seen, meter_seen) = match &liveness.0 {
         Some(c) => (c.nodes_seen().await, c.meters_seen().await),
         None => (HashMap::new(), HashMap::new()),
@@ -54,7 +55,11 @@ pub async fn list_nodes(
         Err(_) => {
             // No database (agent mode): what this process knows.
             let nodes: Vec<NodeInfo> = in_memory.into_values().collect();
-            return Json(serde_json::json!({ "nodes": nodes, "capacity": capacity }));
+            return Json(serde_json::json!({
+                "nodes": nodes,
+                "capacity": capacity,
+                "isolation": isolation,
+            }));
         }
     };
     let now = Utc::now();
@@ -86,6 +91,8 @@ pub async fn list_nodes(
                 "garage": r.get::<Option<String>, _>("garage_id"),
                 "price_area": r.get::<Option<String>, _>("price_area"),
                 "meter_seen": meter_seen.get(&id),
+                "runtime": isolation.get(&id).map(|i| i.runtime.clone()),
+                "network_mode": isolation.get(&id).and_then(|i| i.network_mode.clone()),
             })
         })
         .collect();

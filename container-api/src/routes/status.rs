@@ -15,7 +15,10 @@ pub async fn get_status(app_state: &rocket::State<AppState>) -> Json<serde_json:
         "node_id": c.node_id,
         "mode": format!("{:?}", c.mode).to_lowercase(),
         "dev": c.dev_mode,
-        "network_mode": if c.network_mode.is_bridge() { "bridge" } else { "macvlan" },
+        // Both describe this process. On a controller that runs no containers
+        // they say nothing about the workers: `GET /nodes` has them per node.
+        "runtime": c.mode.is_agent().then(|| c.runtime.as_str()),
+        "network_mode": c.network_mode.as_str(),
         "auth": if c.dev_mode { "none (dev mode)" } else { "wireguard peer" },
     }))
 }
