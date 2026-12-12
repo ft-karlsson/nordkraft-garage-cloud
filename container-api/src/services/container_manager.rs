@@ -247,6 +247,60 @@ fn pick_host_port(
         .unwrap_or(wanted)
 }
 
+/// Does the runtime still know a container by this name or id?
+async fn container_exists(runtime_binary: &str, container: &str) -> bool {
+    tokio::process::Command::new(runtime_binary)
+        .args(["inspect", "--format", "{{.Id}}", container])
+        .output()
+        .await
+        .map(|o| o.status.success())
+        .unwrap_or(false)
+}
+
+/// `rm -f` a container and make sure it is gone.
+///
+/// One `nerdctl rm -f` is not always enough: under gVisor it kills a running
+/// container and exits 0, yet leaves the container behind as "Exited (137)".
+/// Removing that stopped container then works. So: remove, look, and remove
+/// again if it is still there. `Err` carries what the runtime said last.
+pub async fn force_remove(
+    runtime_binary: &str,
+    container: &str,
+    volumes: bool,
+) -> Result<(), String> {
+    let mut args = vec!["rm", "-f"];
+    if volumes {
+        args.push("-v");
+    }
+    args.push(container);
+
+    let mut last = String::new();
+    for attempt in 0..3u64 {
+        if attempt > 0 {
+            tokio::time::sleep(std::time::Duration::from_millis(300 * attempt)).await;
+        }
+        match tokio::process::Command::new(runtime_binary)
+            .args(&args)
+            .output()
+            .await
+        {
+            Ok(out) => last = String::from_utf8_lossy(&out.stderr).trim().to_string(),
+            Err(e) => return Err(format!("{runtime_binary} could not be run: {e}")),
+        }
+        if !container_exists(runtime_binary, container).await {
+            if attempt > 0 {
+                debug!("{container}: gone after {} removals", attempt + 1);
+            }
+            return Ok(());
+        }
+    }
+    Err(if last.is_empty() {
+        "still present after three removals".to_string()
+    } else {
+        last
+    })
+}
+
 /// Label that records which runtime a container was created with.
 pub const RUNTIME_LABEL: &str = "nordkraft.runtime";
 
@@ -861,10 +915,7 @@ impl ContainerManager {
             if let Some(msg) = arch_mismatch_message(&platform, host_oci_arch()) {
                 error!("{} ({})", msg, image);
                 emit(&event_tx, &container_name, "failed", &msg, false);
-                let _ = tokio::process::Command::new(&self.runtime_binary)
-                    .args(["rm", "-f", "-v", &container_name])
-                    .output()
-                    .await;
+                let _ = force_remove(&self.runtime_binary, &container_name, true).await;
                 return Err(msg.into());
             }
         }
@@ -879,10 +930,7 @@ impl ContainerManager {
                 let reason = self.describe_start_failure(&container_name).await;
                 error!("Failed to get IPv4 from container: {}. Removing...", reason);
                 emit(&event_tx, &container_name, "failed", &reason, false);
-                let _ = tokio::process::Command::new(&self.runtime_binary)
-                    .args(["rm", "-f", "-v", &container_name])
-                    .output()
-                    .await;
+                let _ = force_remove(&self.runtime_binary, &container_name, true).await;
                 return Err(reason.into());
             }
         };
@@ -905,10 +953,7 @@ impl ContainerManager {
                 ),
                 false,
             );
-            let _ = tokio::process::Command::new(&self.runtime_binary)
-                .args(["rm", "-f", "-v", &container_name])
-                .output()
-                .await;
+            let _ = force_remove(&self.runtime_binary, &container_name, true).await;
             return Err(format!(
                 "IP assignment failed: expected {} but got {}. \
                  Possible IP conflict or exhausted subnet.",
@@ -1097,21 +1142,9 @@ impl ContainerManager {
                 }
             }
         }
-        let mut rm = vec!["rm", "-f"];
-        if remove_volumes {
-            rm.push("-v");
-        }
-        rm.push(container_name);
-        let out = tokio::process::Command::new(&self.runtime_binary)
-            .args(&rm)
-            .output()
-            .await?;
-        if !out.status.success() {
-            let stderr = String::from_utf8_lossy(&out.stderr);
-            if !stderr.contains("No such container") {
-                return Err(format!("rm {}: {}", container_name, stderr.trim()).into());
-            }
-        }
+        force_remove(&self.runtime_binary, container_name, remove_volumes)
+            .await
+            .map_err(|e| format!("rm {}: {}", container_name, e))?;
         Ok(())
     }
 
@@ -1534,17 +1567,7 @@ impl ContainerManager {
         }
 
         // Remove container
-        let output = tokio::process::Command::new(&self.runtime_binary)
-            .args(["rm", "-f", "-v", &container_name])
-            .output()
-            .await?;
-
-        if !output.status.success() {
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            if !stderr.contains("No such container") {
-                return Err(stderr.into());
-            }
-        }
+        force_remove(&self.runtime_binary, &container_name, true).await?;
 
         // ========== CNI IPAM STATE CLEANUP ==========
         // Clean up CNI host-local IPAM state file to keep DB and CNI in sync
@@ -1615,16 +1638,9 @@ impl ContainerManager {
         let mut removed = Vec::new();
 
         for c in &containers {
-            let output = tokio::process::Command::new(&self.runtime_binary)
-                .args(["rm", "-f", "-v", &c.name])
-                .output()
-                .await?;
-            if !output.status.success() {
-                let stderr = String::from_utf8_lossy(&output.stderr);
-                if !stderr.contains("No such container") {
-                    return Err(format!("rm -f {} failed: {}", c.name, stderr.trim()).into());
-                }
-            }
+            force_remove(&self.runtime_binary, &c.name, true)
+                .await
+                .map_err(|e| format!("rm -f {} failed: {}", c.name, e))?;
 
             if let Some(ip) = &c.container_ip {
                 let network_name = self.macvlan.network_name_for_slot(user_slot as i32);

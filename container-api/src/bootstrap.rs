@@ -197,18 +197,9 @@ pub async fn reset_dev(
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
         .collect();
-    if !ids.is_empty() {
-        let mut args = vec!["rm".to_string(), "-f".to_string()];
-        args.extend(ids.iter().cloned());
-        let out = tokio::process::Command::new(runtime)
-            .args(&args)
-            .output()
-            .await?;
-        if !out.status.success() {
-            warn!(
-                "container cleanup: {}",
-                String::from_utf8_lossy(&out.stderr)
-            );
+    for id in &ids {
+        if let Err(e) = crate::services::container_manager::force_remove(runtime, id, false).await {
+            warn!("container cleanup: {id}: {e}");
         }
     }
     info!("🧹 Dev reset: {} container(s) removed", ids.len());
