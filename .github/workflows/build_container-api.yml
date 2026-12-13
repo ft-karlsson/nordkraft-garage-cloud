@@ -80,18 +80,20 @@ jobs:
     steps:
     - uses: actions/checkout@v4
 
+    # merge-multiple puts every artifact's files straight into dist/. Without it
+    # each artifact lands in dist/<artifact-name>/, and the egressd artifact is
+    # named after its binary, so moving the binary into dist/ hits a directory
+    # of the same name and the raw binaries never reached the release
+    # (v0.3.x–v0.4.1 shipped only tarballs and .sha256 files).
     - name: Download all artifacts
       uses: actions/download-artifact@v4
       with:
         path: dist/
+        merge-multiple: true
 
     - name: Prepare release assets
       run: |
-        # download-artifact@v4 puts each artifact in its own subdir — flatten first
-        find dist/ -name "*.tar.gz" -exec mv {} dist/ \;
-        find dist/ -mindepth 2 -type f -name "nordkraft-egressd-linux-*" -exec mv {} dist/ \;
-
-        # Extract raw binaries from tarballs so install.sh can curl them directly
+        # Extract raw binaries from tarballs so install-node.sh can curl them directly
         for f in dist/nordkraft-linux-*.tar.gz; do
           [ -f "$f" ] || continue
           platform=$(basename "$f" .tar.gz | sed 's/nordkraft-//')
@@ -112,9 +114,14 @@ jobs:
 
         echo "=== dist/ contents ==="
         ls -la dist/
+        # Every file the release step lists must exist, or the step silently skips it.
+        for f in nordkraft-linux-x86_64 nordkraft-linux-aarch64 \
+                 nordkraft-egressd-linux-x86_64 nordkraft-egressd-linux-aarch64; do
+          [ -f "dist/$f" ] && [ -f "dist/$f.sha256" ] || { echo "missing dist/$f(.sha256)"; exit 1; }
+        done
 
     - name: Copy schema.sql for install.sh
-      run: cp database/schema.sql dist/schema.sql || true
+      run: cp setup/schema.sql dist/schema.sql
 
     - name: Create Release on Public Repo
       uses: softprops/action-gh-release@v1
