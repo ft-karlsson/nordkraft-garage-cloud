@@ -132,12 +132,19 @@ VPN_SERVER_IP="172.20.0.254"
 GITHUB_REPO="ft-karlsson/nordkraft-io-garage-cloud"
 # Upstream containerd: Ubuntu's package (2.2.1) predates the mount-manager fixes the
 # EROFS snapshotter's block mode needs (>= 2.2.3). The package stays installed for its
-# unit, runc and shims; the upstream binary takes over via a systemd drop-in.
-CONTAINERD_VERSION="2.2.10"
-NERDCTL_VERSION="2.4.2"
+# unit and shims; the upstream binary takes over via a systemd drop-in. 2.3 is the LTS
+# line: 2.2 saw no release after 2.2.10 (Oct 2026) and missed the Dec 2026 fixes.
+CONTAINERD_VERSION="2.3.8"
+NERDCTL_VERSION="2.4.3"
+# Upstream runc over Ubuntu's 1.3.x: the 1.3 branch is unsupported upstream and gets no
+# more CVE fixes (CVE-2026-151720, Dec 2026, was the first it missed). It goes to
+# /usr/local/sbin, which the containerd unit's PATH searches before /usr/sbin, so the
+# shims pick it up; the package stays installed for rollback.
+RUNC_VERSION="1.5.4"
 # Fixed size of every container's own writable layer (not the volume). See setup/VOLUME_QUOTAS.md
 ROOTFS_SIZE="${ROOTFS_SIZE:-4GiB}"
-CNI_VERSION="1.6.2"
+# CNI plugins 1.6.0-1.8.0 carried a portmap flaw (CVE-2025-67499, nftables backend only).
+CNI_VERSION="1.10.0"
 # Kata 4.x ships two tarballs: kata-static-* is the Rust runtime (runtime-rs, default since
 # 4.0); kata-go-static-* is the Go shim (containerd-shim-kata-v2) this installer configures.
 KATA_VERSION="4.4.0"
@@ -355,6 +362,21 @@ if ! $DEV && [[ "$(/usr/local/bin/containerd --version 2>/dev/null | awk '{print
 fi
 log "containerd $({ /usr/local/bin/containerd --version 2>/dev/null || containerd --version; } | awk '{print $3}')"
 
+# --- runc (upstream binary over the Ubuntu package) ---------------------------
+if [[ "$(/usr/local/sbin/runc --version 2>/dev/null | awk 'NR==1{print $3}')" != "${RUNC_VERSION}" ]]; then
+  log "Installing runc ${RUNC_VERSION} to /usr/local/sbin..."
+  TMP=$(mktemp -d)
+  curl -fsSL -o "$TMP/runc.${GO_ARCH}" \
+    "https://github.com/opencontainers/runc/releases/download/v${RUNC_VERSION}/runc.${GO_ARCH}"
+  curl -fsSL -o "$TMP/runc.sha256sum" \
+    "https://github.com/opencontainers/runc/releases/download/v${RUNC_VERSION}/runc.sha256sum"
+  (cd "$TMP" && grep " runc.${GO_ARCH}\$" runc.sha256sum | sha256sum -c - >/dev/null) \
+    || error "runc ${RUNC_VERSION}: checksum mismatch"
+  install -m 0755 "$TMP/runc.${GO_ARCH}" /usr/local/sbin/runc
+  rm -rf "$TMP"
+fi
+log "runc $(/usr/local/sbin/runc --version | awk 'NR==1{print $3}')"
+
 # --- nerdctl ----------------------------------------------------------------
 if [[ "$(nerdctl --version 2>/dev/null | awk '{print $3}')" != "${NERDCTL_VERSION}" ]]; then
   log "Installing nerdctl ${NERDCTL_VERSION}..."
@@ -365,13 +387,30 @@ fi
 log "nerdctl $(nerdctl --version | awk '{print $3}')"
 
 # --- CNI plugins (bridge, macvlan, host-local, portmap, firewall) ------------
-if [[ ! -x /opt/cni/bin/bridge ]]; then
+# Run with no CNI_COMMAND, a plugin prints its about line to stderr: upstream builds say
+# "CNI bridge plugin v1.10.0", Ubuntu's say "version unknown". Missing binary: no match.
+cni_installed_version() { /opt/cni/bin/bridge 2>&1 </dev/null | awk 'NR==1{print $NF}'; }
+if [[ "$(cni_installed_version)" != "v${CNI_VERSION}" ]]; then
   log "Installing CNI plugins ${CNI_VERSION}..."
+  TMP=$(mktemp -d)
+  CNI_TGZ="cni-plugins-linux-${GO_ARCH}-v${CNI_VERSION}.tgz"
+  curl -fsSL -o "$TMP/$CNI_TGZ" \
+    "https://github.com/containernetworking/plugins/releases/download/v${CNI_VERSION}/${CNI_TGZ}"
+  curl -fsSL -o "$TMP/$CNI_TGZ.sha256" \
+    "https://github.com/containernetworking/plugins/releases/download/v${CNI_VERSION}/${CNI_TGZ}.sha256"
+  (cd "$TMP" && sha256sum -c "$CNI_TGZ.sha256" >/dev/null) \
+    || error "CNI plugins ${CNI_VERSION}: checksum mismatch"
   mkdir -p /opt/cni/bin
-  curl -fsSL "https://github.com/containernetworking/plugins/releases/download/v${CNI_VERSION}/cni-plugins-linux-${GO_ARCH}-v${CNI_VERSION}.tgz" \
-    | tar -xz -C /opt/cni/bin/
+  tar -xzf "$TMP/$CNI_TGZ" -C /opt/cni/bin/
+  rm -rf "$TMP"
 fi
-log "CNI plugins ready"
+# nerdctl searches /usr/lib/cni (Ubuntu's containernetworking-plugins, which podman pulls
+# in) before /opt/cni/bin, so without this pin an old distro build silently wins.
+mkdir -p /etc/nerdctl
+if ! grep -qs '^cni_path' /etc/nerdctl/nerdctl.toml; then
+  printf 'cni_path = "/opt/cni/bin"\n' >> /etc/nerdctl/nerdctl.toml
+fi
+log "CNI plugins $(cni_installed_version) in /opt/cni/bin"
 
 # --- containerd config -------------------------------------------------------
 mkdir -p /etc/containerd

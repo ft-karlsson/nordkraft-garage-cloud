@@ -170,8 +170,8 @@ request for one was closed.
 
 | component | needed | why |
 |---|---|---|
-| containerd | 2.2.3 or newer (2.2.10 installed) | the mount manager has to create the block file during layer extraction; 2.2.1 fails with `could not open backing file … rwlayer.img` |
-| nerdctl | 2.2.0 or newer (2.4.2 installed) | mount-manager support in the client |
+| containerd | 2.2.3 or newer (installer pins 2.3.8) | the mount manager has to create the block file during layer extraction; 2.2.1 fails with `could not open backing file … rwlayer.img` |
+| nerdctl | 2.2.0 or newer (installer pins 2.4.3) | mount-manager support in the client |
 | kernel | erofs module loaded (`modprobe erofs`, `/etc/modules-load.d/erofs.conf`) | containerd skips the snapshotter without it |
 | erofs-utils | 1.7 or newer | `mkfs.erofs` for layer conversion |
 | e2fsprogs | present on Ubuntu | `mkfs.ext4` for the writable block |
